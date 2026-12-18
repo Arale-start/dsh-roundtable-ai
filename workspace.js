@@ -17,8 +17,11 @@
 //   * The lexical target must stay inside the scope root (path.resolve check),
 //     and the realpath of every existing target must stay inside the realpath
 //     of the scope root, so symlinks/junctions cannot escape the workspace.
-//   * Raw bytes are only served for images and downloads; every other text-like
-//     file is returned as JSON so the DSH origin never renders untrusted HTML.
+//   * Raw bytes are served for images, downloads and the preview route. Preview
+//     serves HTML only under a sandboxing CSP (opaque origin), PDF/images as-is,
+//     and Office files as PDF after conversion through DSH's optional officeKit;
+//     every other text-like file is still returned as JSON so the DSH origin
+//     never renders untrusted HTML from the ordinary read route.
 //
 // This module is intentionally free of Cordis/DSH imports so node:test can
 // exercise it without a running Harness.
@@ -35,6 +38,8 @@ export const DEFAULT_LIMITS = Object.freeze({
   textBytes: 512 * 1024,
   imageBytes: 20 * 1024 * 1024,
   downloadBytes: 64 * 1024 * 1024,
+  previewBytes: 32 * 1024 * 1024,
+  officeBytes: 64 * 1024 * 1024,
 })
 
 const IMAGE_MIME_BY_EXT = Object.freeze({
@@ -105,6 +110,47 @@ const MIME_BY_EXT = Object.freeze({
 })
 
 const RESERVED_DEVICE_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i
+
+/** Extensions rendered inline as HTML; only ever served under `HTML_PREVIEW_CSP`. */
+const HTML_PREVIEW_EXTENSIONS = new Set(['.html', '.htm'])
+
+/**
+ * Office extensions mapped to the extension passed to officeKit.convert (no dot).
+ * doc/docx/xls/xlsx/ppt/pptx are OfficeKitRequest's declared union; odt/ods/odp
+ * go through the same runtime convert path (LibreOffice reads `source.<ext>`)
+ * even though the published type union does not list them yet.
+ */
+export const OFFICE_PREVIEW_EXTENSIONS = Object.freeze({
+  '.doc': 'doc',
+  '.docx': 'docx',
+  '.xls': 'xls',
+  '.xlsx': 'xlsx',
+  '.ppt': 'ppt',
+  '.pptx': 'pptx',
+  '.odt': 'odt',
+  '.ods': 'ods',
+  '.odp': 'odp',
+})
+
+/**
+ * CSP for HTML previews served from the DSH origin. `sandbox` (without
+ * allow-same-origin) gives the document an opaque origin: inline/remote scripts
+ * and chart libraries still run, but the document can never read the DSH origin,
+ * its cookies or its storage.
+ */
+export const HTML_PREVIEW_CSP = [
+  'sandbox allow-scripts allow-popups allow-forms allow-modals',
+  "default-src 'none'",
+  "script-src 'unsafe-inline' https:",
+  "style-src 'unsafe-inline' https:",
+  'img-src data: blob: https:',
+  'font-src data: https:',
+  'connect-src https:',
+  'media-src data: blob: https:',
+].join('; ')
+
+/** Sandbox used for direct image responses (keeps inline SVG from running on the DSH origin). */
+const IMAGE_PREVIEW_CSP = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox"
 
 /* ------------------------------------------------------------------ errors */
 
@@ -593,6 +639,129 @@ export async function readWorkspaceFile(root, relative = '', options = {}) {
   return { kind: 'text', name, path: rel, size, text, truncated }
 }
 
+/**
+ * Resolve one workspace file for inline preview and return a transport-agnostic
+ * descriptor:
+ *   html   -> { kind:'html', name, path, size, mime:'text/html', body }
+ *   pdf    -> { kind:'pdf', name, path, size, mime:'application/pdf', body }
+ *   image  -> { kind:'image', name, path, size, mime, body }
+ *   office -> { kind:'office', name, path, size, extension, source }
+ * Anything else is rejected with a 415 before any bytes are read. HTML and PDF
+ * are read up to `previewBytes` without being classified/truncated as text; the
+ * caller must serve HTML only with `HTML_PREVIEW_CSP` attached. The same
+ * session/path/realpath safety checks as `readWorkspaceFile` apply.
+ */
+export async function readWorkspacePreview(root, relative = '', options = {}) {
+  if (typeof root !== 'string' || !root.trim()) throw workspaceError('工作区路径无效', 503)
+  const limits = { ...DEFAULT_LIMITS, ...(options.limits || {}) }
+  const rootResolved = resolve(root)
+  let rootReal
+  try {
+    rootReal = await realpath(rootResolved)
+  } catch (error) {
+    if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
+      throw workspaceError(`工作区目录不存在：${rootResolved}`, 404)
+    }
+    throw error
+  }
+  const rel = normalizeRelativePath(relative)
+  if (!rel) throw workspaceError('缺少要预览的文件路径', 400)
+  const target = safeJoin(rootReal, rel)
+  let targetReal
+  try {
+    targetReal = await realpath(target)
+  } catch (error) {
+    if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
+      throw workspaceError(`文件不存在：${rel}`, 404)
+    }
+    throw error
+  }
+  if (!isPathInside(rootReal, targetReal)) throw workspaceError('拒绝访问工作区外的路径', 403)
+  let info
+  try {
+    info = await stat(targetReal)
+  } catch (error) {
+    if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
+      throw workspaceError(`文件不存在：${rel}`, 404)
+    }
+    throw error
+  }
+  if (info.isDirectory()) throw workspaceError(`这个路径是目录：${rel}`, 400)
+  if (!info.isFile()) throw workspaceError(`不支持预览这种路径：${rel}`, 400)
+
+  const name = basename(target)
+  const ext = extnameOf(name)
+  const size = info.size
+
+  if (HTML_PREVIEW_EXTENSIONS.has(ext)) {
+    if (size > limits.previewBytes) {
+      throw workspaceError(`HTML 文件过大（${size} 字节），无法预览；上限 ${limits.previewBytes} 字节`, 413)
+    }
+    const body = await readWholeFile(targetReal, limits.previewBytes)
+    return { kind: 'html', name, path: rel, size: body.length, mime: 'text/html', body }
+  }
+
+  if (ext === '.pdf') {
+    if (size > limits.previewBytes) {
+      throw workspaceError(`PDF 文件过大（${size} 字节），无法预览；上限 ${limits.previewBytes} 字节`, 413)
+    }
+    const body = await readWholeFile(targetReal, limits.previewBytes)
+    return { kind: 'pdf', name, path: rel, size: body.length, mime: 'application/pdf', body }
+  }
+
+  const imageMime = IMAGE_MIME_BY_EXT[ext]
+  if (imageMime) {
+    if (size > limits.imageBytes) {
+      throw workspaceError(`图片过大（${size} 字节），无法预览；请下载（预览上限 ${limits.imageBytes} 字节）`, 413)
+    }
+    const body = await readWholeFile(targetReal, limits.imageBytes)
+    return { kind: 'image', name, path: rel, size: body.length, mime: imageMime, body }
+  }
+
+  const extension = OFFICE_PREVIEW_EXTENSIONS[ext]
+  if (extension) {
+    if (size > limits.officeBytes) {
+      throw workspaceError(`Office 文件过大（${size} 字节），无法预览；上限 ${limits.officeBytes} 字节`, 413)
+    }
+    const version = `${info.mtimeMs}:${info.size}`
+    return {
+      kind: 'office',
+      name,
+      path: rel,
+      size,
+      extension,
+      source: {
+        // officeKit caches by [key, version, extension, operation]; the version
+        // is the same mtime+size identity we authorize with below.
+        key: JSON.stringify(['roundtable-workspace', rel, targetReal]),
+        version,
+        bytes: size,
+        // Deferred bounded read for officeKit: refuse a source that changed
+        // after the stat above and never read past our own Office limit.
+        async read(signal, maxBytes) {
+          signal?.throwIfAborted?.()
+          const cap = Math.min(
+            limits.officeBytes,
+            Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : limits.officeBytes,
+          )
+          const unchanged = async () => {
+            const current = await stat(targetReal)
+            if (!current.isFile() || `${current.mtimeMs}:${current.size}` !== version) {
+              throw new Error('Office 文件在转换期间发生了变化，请重试')
+            }
+          }
+          await unchanged()
+          const bytes = await readWholeFile(targetReal, cap)
+          await unchanged()
+          return { bytes, version }
+        },
+      },
+    }
+  }
+
+  throw workspaceError(`不支持预览这种文件类型：${ext || '无扩展名'}`, 415)
+}
+
 /* -------------------------------------------------------------- open/reveal */
 
 function asciiFilename(name) {
@@ -622,12 +791,53 @@ function rawHeaders(result, { download }) {
     'content-disposition': contentDisposition(result.name, download ? 'attachment' : 'inline'),
   }
   if (!download) {
-    // Only images are served inline. A CSP sandbox keeps a directly opened SVG
+    // The ordinary read route only serves images inline, and the preview route
+    // reuses these headers for images. A CSP sandbox keeps a directly opened SVG
     // (or any future image format with active content) from running script on
     // the DSH origin.
-    headers['content-security-policy'] = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox"
+    headers['content-security-policy'] = IMAGE_PREVIEW_CSP
   }
   return headers
+}
+
+/** `report.docx` -> `report.pdf` (used for the inline PDF generated by officeKit). */
+function officePdfName(name) {
+  const base = String(name || 'preview').replace(/\.[^.]+$/, '') || 'preview'
+  return `${base}.pdf`
+}
+
+/** Normalize the PDF bytes returned by a converter to a Buffer. */
+function previewPdfBuffer(value) {
+  if (value instanceof ArrayBuffer) return Buffer.from(value)
+  if (ArrayBuffer.isView(value)) return Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+  return null
+}
+
+/** Response headers for the preview route's raw branches. */
+function previewResponseHeaders(preview) {
+  if (preview.kind === 'html') {
+    return {
+      'content-type': 'text/html; charset=utf-8',
+      'content-length': preview.size,
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'content-disposition': contentDisposition(preview.name, 'inline'),
+      'content-security-policy': HTML_PREVIEW_CSP,
+    }
+  }
+  if (preview.kind === 'pdf') {
+    // PDFs are rendered by the browser's PDF viewer; a CSP sandbox here would
+    // break embedding, and PDF JavaScript does not run in the DSH origin.
+    return {
+      'content-type': 'application/pdf',
+      'content-length': preview.size,
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'content-disposition': contentDisposition(preview.name, 'inline'),
+    }
+  }
+  if (preview.kind === 'image') return rawHeaders(preview, { download: false })
+  return {}
 }
 
 function explorerCommand(target, { kind = 'dir', platform = process.platform } = {}) {
@@ -708,6 +918,9 @@ export function createWorkspaceHost(options = {}) {
   if (typeof sendJson !== 'function') throw new TypeError('createWorkspaceHost requires sendJson')
   if (typeof readJsonRequest !== 'function') throw new TypeError('createWorkspaceHost requires readJsonRequest')
   const launch = typeof options.openTarget === 'function' ? options.openTarget : openInExplorer
+  // Optional Office -> PDF converter injected by index.js (backed by DSH's
+  // `officeKit` service). Without it, Office previews fail with a clear 503.
+  const convertOffice = typeof options.convertOffice === 'function' ? options.convertOffice : null
   const limits = { ...DEFAULT_LIMITS, ...(options.limits || {}) }
 
   const resolveBase = async () => {
@@ -813,6 +1026,64 @@ export function createWorkspaceHost(options = {}) {
     throw workspaceError('不支持的文件类型', 415)
   }
 
+  /**
+   * Inline preview: HTML (sandboxing CSP), PDF, images, and Office files
+   * converted to PDF through the injected converter. Everything else is 415.
+   */
+  const previewWorkspaceResource = async (params = {}) => {
+    const scope = normalizeScope(params.scope)
+    const base = await resolveBase()
+    const roots = await resolveScopeRoots({
+      base,
+      sessionId: params.sessionId,
+      scope,
+      ensureSession: false,
+    })
+    const preview = await readWorkspacePreview(roots.root, params.path, { limits })
+    if (preview.kind === 'html' || preview.kind === 'pdf' || preview.kind === 'image') {
+      return { kind: 'raw', status: 200, headers: previewResponseHeaders(preview), body: preview.body }
+    }
+    if (preview.kind === 'office') {
+      if (!convertOffice) {
+        const error = workspaceError('当前 DSH 缺少 Office 预览引擎，无法预览 Office 文件', 503)
+        error.available = false
+        throw error
+      }
+      let pdf
+      try {
+        pdf = await convertOffice({
+          extension: preview.extension,
+          name: preview.name,
+          path: preview.path,
+          source: preview.source,
+        })
+      } catch (error) {
+        if (error && Number.isInteger(error.status)) {
+          if (error.status === 503 && error.available === undefined) error.available = false
+          throw error
+        }
+        throw workspaceError(`Office 预览转换失败：${errorText(error)}`, 502)
+      }
+      const body = previewPdfBuffer(pdf)
+      if (!body || !body.length) {
+        throw workspaceError('Office 预览转换失败：转换器没有返回 PDF 内容', 502)
+      }
+      return {
+        kind: 'raw',
+        status: 200,
+        headers: {
+          'content-type': 'application/pdf',
+          'content-length': body.length,
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+          'content-disposition': contentDisposition(officePdfName(preview.name), 'inline'),
+        },
+        body,
+      }
+    }
+    throw workspaceError('不支持预览这种文件类型', 415)
+  }
+
   const openWorkspaceTarget = async (params = {}) => {
     const scope = normalizeScope(params.scope)
     const base = await resolveBase()
@@ -914,12 +1185,33 @@ export function createWorkspaceHost(options = {}) {
     }
   }
 
+  const handlePreview = async (req, res) => {
+    if (req.method !== 'GET') {
+      sendJson(res, 405, { ok: false, error: 'method not allowed' })
+      return
+    }
+    try {
+      const url = new URL(req.url || '/', 'http://localhost')
+      const resource = await previewWorkspaceResource({
+        sessionId: url.searchParams.get('sessionId') ?? undefined,
+        scope: url.searchParams.get('scope') ?? undefined,
+        path: url.searchParams.get('path') ?? undefined,
+      })
+      res.writeHead(resource.status, resource.headers)
+      res.end(resource.body)
+    } catch (error) {
+      respondError(res, error)
+    }
+  }
+
   return {
     list: listWorkspace,
     readFile: readWorkspaceResource,
+    preview: previewWorkspaceResource,
     open: openWorkspaceTarget,
     handleList,
     handleFile,
+    handlePreview,
     handleOpen,
   }
 }

@@ -40,6 +40,16 @@ import {
   providerHasPendingChanges,
   toProviderDraft,
 } from './provider-settings.js'
+import {
+  basenameOf,
+  collectSessionLinks,
+  fileExtensionOf,
+  looksLikeDirectoryPath,
+  parentDirectoryOf,
+  previewKindForName,
+  resolveLinkTarget,
+  tokenizeInline,
+} from './links.js'
 
 const ACTIVE_KEY = 'ai-roundtable:active'
 const SIDEBAR_KEY = 'ai-roundtable:sidebar'
@@ -163,10 +173,13 @@ async function readEvents(response, onEvent) {
 
 export function createNativeApp(React, options = {}) {
   const h = React.createElement
-  const { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } = React
+  const { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useContext } = React
   const apiBase = baseOf(options.apiBase)
   const assetBase = baseOf(options.assetBase ?? options.apiBase)
   const storage = options.storage || window.localStorage
+  // Markdown anchors get their click handler from this context so the renderer
+  // never reaches into module globals or window.
+  const LinkContext = React.createContext(null)
 
   const CARD_ART_BY_PRESET = {
     'preset-host': 'host.jpg',
@@ -335,6 +348,14 @@ export function createNativeApp(React, options = {}) {
         if (task.reasoning) return { kind: 'think', text: lastLineOf(task.reasoning, 120) }
       }
     }
+    for (const task of (Array.isArray(project.tasks) ? project.tasks : [])) {
+      if (task.status === 'pending' && task.retry) {
+        return { kind: 'think', text: `${task.workerLabel || '成员'} ${retryDelayText(task.retry)}` }
+      }
+      if (task.status === 'pending' && task.reassign) {
+        return { kind: 'think', text: `${taskReassignLabel(task)}：${task.workerLabel || '成员'} 等待执行` }
+      }
+    }
     for (let index = (project.tasks || []).length - 1; index >= 0; index -= 1) {
       const task = project.tasks[index]
       const step = latestStepOf(task.steps)
@@ -347,6 +368,16 @@ export function createNativeApp(React, options = {}) {
 
   function taskRollingSummary(task) {
     if (!task) return ''
+    if (task.status !== 'running' && task.retry) {
+      const error = task.retry.error ? ` · ${shortTraceText(task.retry.error, 70)}` : ''
+      return `${retryDelayText(task.retry)}${error}`
+    }
+    if (task.status === 'pending' && task.reassign) {
+      return `${taskReassignLabel(task)}，等待 ${task.workerLabel || '新成员'} 执行`
+    }
+    if (task.status === 'running' && task.retrying) {
+      return `重试执行中（第 ${task.attempts || 2} 次）${task.retryError ? ` · ${shortTraceText(task.retryError, 60)}` : ''}`
+    }
     const step = latestStepOf(task.steps)
     if (step) return `${TRACE_KIND_LABELS[step.kind || 'tool'] || '工具'} · ${step.summary || step.name || ''}`
     const reasoning = lastLineOf(task.reasoning, 120)
@@ -357,14 +388,75 @@ export function createNativeApp(React, options = {}) {
 
   function taskTraceStatus(task) {
     if (!task) return ''
-    if (task.status === 'running') return '执行中…'
+    if (task.status === 'running') {
+      return task.attempts > 1 ? `执行中… · 第 ${task.attempts} 次` : '执行中…'
+    }
     if (task.status === 'error' || task.ok === false) return '失败'
     if (task.status === 'pending') {
+      if (task.retry) return retryDelayText(task.retry)
+      if (task.reassign) return task.reassign.actor === 'lead' ? '等待主管执行' : '已改派 · 等待执行'
       if (task.verdict && task.verdict.pass === false) return '未通过 · 等待返工'
       return task.feedback ? '等待返工' : '等待'
     }
     if (task.verdict) return task.verdict.pass === false ? '需返工' : '通过'
     return task.ms ? seconds(task.ms) : '完成'
+  }
+
+  /** Local wall-clock `HH:MM` used by the "完成于 / 已停止于 / 中止于" meta. */
+  function formatClock(value) {
+    const time = Number(value)
+    if (!Number.isFinite(time) || time <= 0) return ''
+    const date = new Date(time)
+    return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+  }
+
+  /** "5s 后重试" for a `task-retry` payload; short delays stay in ms. */
+  function retryDelayText(retry) {
+    const delay = Number(retry && retry.delayMs) || 0
+    if (delay <= 0) return '即将重试'
+    if (delay < 1000) return `${Math.max(1, Math.round(delay))}ms 后重试`
+    return `${Math.round(delay / 1000)}s 后重试`
+  }
+
+  function taskReassignLabel(task) {
+    if (!task || !task.reassign) return ''
+    return task.reassign.actor === 'lead' || task.takenOverByLead ? '主管接管' : '改派'
+  }
+
+  function taskFormatLabel(task) {
+    if (!task) return ''
+    const format = String(task.format || '').trim().toLowerCase()
+    if (format && format !== 'other' && format !== 'file') return format.toUpperCase()
+    if (task.deliverable === 'file') return '文件'
+    return ''
+  }
+
+  function pushMemberFailure(project, entry) {
+    if (!project || !entry) return
+    const list = Array.isArray(project.memberFailures) ? project.memberFailures.slice() : []
+    const keyOf = (item) => [
+      item.workerId || '',
+      item.taskId || '',
+      item.errorKind || '',
+      item.error || '',
+    ].join('|')
+    const key = keyOf(entry)
+    if (!list.some((item) => keyOf(item) === key)) list.push(entry)
+    project.memberFailures = list.slice(-20)
+  }
+
+  function normalizeFailedMembers(event) {
+    const raw = Array.isArray(event && event.failedMembers) ? event.failedMembers : []
+    const seen = new Set()
+    const result = []
+    for (const item of raw) {
+      const id = typeof item === 'string' ? item.trim() : ''
+      if (!id || seen.has(id)) continue
+      seen.add(id)
+      result.push(id)
+      if (result.length >= 12) break
+    }
+    return result
   }
 
   function appendToolStep(target, event) {
@@ -653,6 +745,63 @@ export function createNativeApp(React, options = {}) {
     )
   }
 
+  function StopIcon({ className = 'rtn-artifact-glyph' } = {}) {
+    return h('svg', {
+      className,
+      viewBox: '0 0 24 24',
+      fill: 'currentColor',
+      'aria-hidden': true,
+    }, h('rect', { x: 6.5, y: 6.5, width: 11, height: 11, rx: 2.2 }))
+  }
+
+  function CopyIcon({ className = 'rtn-artifact-glyph' } = {}) {
+    return h('svg', {
+      className,
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 1.6,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': true,
+    },
+      h('rect', { x: 8.5, y: 8.5, width: 11, height: 11, rx: 2.2 }),
+      h('path', { d: 'M5.5 15.5v-9A2 2 0 0 1 7.5 4.5h9' }),
+    )
+  }
+
+  function GlobeIcon({ className = 'rtn-artifact-glyph' } = {}) {
+    return h('svg', {
+      className,
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 1.6,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': true,
+    },
+      h('circle', { cx: 12, cy: 12, r: 8.6 }),
+      h('path', { d: 'M3.6 12h16.8M12 3.4c2.4 2.4 3.5 5.4 3.5 8.6S14.4 18.2 12 20.6C9.6 18.2 8.5 15.2 8.5 12S9.6 5.8 12 3.4Z' }),
+    )
+  }
+
+  function LinkIcon({ className = 'rtn-link-inline-icon' } = {}) {
+    return h('svg', {
+      className,
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 1.7,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': true,
+    },
+      h('path', { d: 'M10.3 13.7a4 4 0 0 0 5.7 0l2.8-2.8a4 4 0 0 0-5.7-5.7l-1.4 1.4' }),
+      h('path', { d: 'M13.7 10.3a4 4 0 0 0-5.7 0l-2.8 2.8a4 4 0 0 0 5.7 5.7l1.4-1.4' }),
+    )
+  }
+
   function formatBytes(value) {
     const bytes = Number(value) || 0
     if (bytes < 1024) return `${bytes} B`
@@ -867,34 +1016,66 @@ export function createNativeApp(React, options = {}) {
     }, h('path', { d: 'm6 9 6 6 6-6' }))
   }
 
-  /** Minimal markdown renderer for model answers. */
+  function renderInlineTokens(tokens, keyPrefix, openLink) {
+    const nodes = []
+    for (const [index, token] of (Array.isArray(tokens) ? tokens : []).entries()) {
+      if (!token) continue
+      const key = `${keyPrefix}-${index}`
+      if (token.type === 'text') {
+        nodes.push(token.text)
+        continue
+      }
+      if (token.type === 'bold') {
+        nodes.push(h('strong', { key }, ...renderInlineTokens(token.children, key, openLink)))
+        continue
+      }
+      if (token.type === 'code') {
+        nodes.push(h('code', { key }, token.text))
+        continue
+      }
+      if (token.type !== 'link') continue
+      if (token.kind === 'unknown') {
+        nodes.push(token.label || token.target || '')
+        continue
+      }
+      const url = token.kind === 'url' ? token.target : ''
+      const isCode = token.source === 'code'
+      const content = isCode ? h('code', null, token.label || token.target) : (token.label || token.target)
+      nodes.push(h('a', {
+        key,
+        className: `rtn-link${isCode ? ' rtn-link-code' : ''}${url ? ' is-url' : ' is-file'}`,
+        href: url || '#',
+        target: url ? '_blank' : undefined,
+        rel: url ? 'noopener noreferrer' : undefined,
+        title: url ? `在右侧预览栏打开网页：${url}` : `在右侧预览栏打开文件：${token.target}`,
+        'data-link-kind': token.kind,
+        'data-link-source': token.source,
+        onClick: (event) => {
+          const modified = event.metaKey || event.ctrlKey || event.shiftKey || event.altKey
+          // Ctrl/Cmd-click on a URL keeps the browser's "open in new tab" behavior;
+          // file links always go to the preview sidebar.
+          if (url && modified) return
+          event.preventDefault()
+          event.stopPropagation()
+          if (typeof openLink === 'function') openLink(token.target, token.kind)
+          else if (url) window.open(url, '_blank', 'noopener,noreferrer')
+        },
+      }, content))
+    }
+    return nodes
+  }
+
+  /** Minimal markdown renderer for model answers; URLs and file paths become anchors. */
   function Markdown({ text }) {
     const rawToolMarkup = looksLikeRawToolMarkup(text)
+    const linkContext = useContext(LinkContext)
+    const openLink = linkContext && typeof linkContext.openLink === 'function' ? linkContext.openLink : null
     const nodes = useMemo(() => {
       const source = typeof text === 'string' ? text : ''
       if (!source.trim()) return []
       if (rawToolMarkup) return []
 
-      const inline = (value, keyPrefix) => {
-        const chunks = []
-        const pattern = /(\*\*[^*]+\*\*|`[^`]+`)/g
-        let last = 0
-        let match
-        let index = 0
-        while ((match = pattern.exec(value)) !== null) {
-          if (match.index > last) chunks.push(value.slice(last, match.index))
-          const token = match[0]
-          if (token.startsWith('**')) {
-            chunks.push(h('strong', { key: `${keyPrefix}-b${index}` }, token.slice(2, -2)))
-          } else {
-            chunks.push(h('code', { key: `${keyPrefix}-c${index}` }, token.slice(1, -1)))
-          }
-          index += 1
-          last = match.index + token.length
-        }
-        if (last < value.length) chunks.push(value.slice(last))
-        return chunks
-      }
+      const inline = (value, keyPrefix) => renderInlineTokens(tokenizeInline(value), keyPrefix, openLink)
 
       const result = []
       const lines = source.split(/\r?\n/)
@@ -957,7 +1138,7 @@ export function createNativeApp(React, options = {}) {
         result.push(h('p', { key: `p-${cursor}` }, ...inline(paragraph.join(' '), `p-${cursor}`)))
       }
       return result
-    }, [text, rawToolMarkup])
+    }, [text, rawToolMarkup, openLink])
     if (rawToolMarkup) {
       return h('div', { className: 'rtn-raw-tool-warning', role: 'alert' },
         h('strong', null, '未解析的工具调用标记已隐藏'),
@@ -3810,6 +3991,8 @@ export function createNativeApp(React, options = {}) {
 
   function projectPhaseText(project) {
     if (!project) return ''
+    if (project.stopped) return '已停止'
+    if (project.aborted) return '已中止'
     if (project.direct) return '主管直接回答'
     if (project.gate) return '等待你的确认'
     if (project.phase === 'done') return '已完成'
@@ -3855,13 +4038,27 @@ export function createNativeApp(React, options = {}) {
       const running = task.status === 'running'
       const verdictText = task.verdict ? (task.verdict.pass ? '已通过' : '需返工') : ''
       const timeText = task.ms ? seconds(task.ms) : ''
+      const reassignLabel = taskReassignLabel(task)
       const status = running
-        ? `执行中…${task.attempts > 1 ? `（第 ${task.attempts} 次）` : ''}`
+        ? `执行中…${task.attempts > 1 ? `（第 ${task.attempts} 次${task.retrying ? '·重试' : ''}）` : ''}`
         : failed ? '失败'
           : task.status === 'pending'
-            ? (task.verdict && task.verdict.pass === false ? '未通过（需返工）' : task.feedback ? '等待返工' : '等待')
+            ? (task.retry
+              ? retryDelayText(task.retry)
+              : task.reassign
+                ? `${reassignLabel} · 等待`
+                : (task.verdict && task.verdict.pass === false ? '未通过（需返工）' : task.feedback ? '等待返工' : '等待'))
             : [verdictText, timeText].filter(Boolean).join(' · ') || '完成'
       const detail = [
+        task.reassign
+          ? `【${reassignLabel}】${task.reassign.fromWorkerLabel || task.reassignedFrom || '原成员'} → ${task.reassign.toWorkerLabel || task.workerLabel || '新成员'}：${task.reassign.reason || (task.reassign.actor === 'lead' ? '由主管接管' : '由主管改派')}`
+          : '',
+        task.retry
+          ? `【等待重试】第 ${task.retry.attempt || (Number(task.attempts) || 1) + 1} 次尝试 · ${retryDelayText(task.retry)}${task.retry.error ? ` · ${task.retry.error}` : ''}`
+          : '',
+        task.memberFailure
+          ? `【成员失败】${task.memberFailure.workerLabel || task.memberFailure.workerId || '成员'}${task.memberFailure.workerModel ? `（${task.memberFailure.workerModel}）` : ''}${task.memberFailure.errorKind ? ` · ${task.memberFailure.errorKind}` : ''}${task.memberFailure.error ? ` · ${task.memberFailure.error}` : ''}`
+          : '',
         failed ? (task.error || '失败') : (task.text || ''),
         task.feedback ? `【主管反馈】${task.feedback}` : '',
       ].filter(Boolean).join('\n\n')
@@ -3874,6 +4071,25 @@ export function createNativeApp(React, options = {}) {
         status,
         detail: withText ? detail : '',
         failed,
+      })
+    }
+    const memberFailures = Array.isArray(project && project.memberFailures) ? project.memberFailures : []
+    for (const [index, failure] of memberFailures.entries()) {
+      push({
+        key: `member-failure-${index}`,
+        label: failure.workerLabel || failure.workerId || '成员',
+        task: `成员失败${failure.taskTitle ? ` · ${failure.taskTitle}` : ''}`,
+        status: '失败',
+        detail: withText
+          ? [
+            failure.errorKind ? `错误类型：${failure.errorKind}` : '',
+            failure.error || '执行失败',
+            failure.failedMembers && failure.failedMembers.length
+              ? `已失败成员：${failure.failedMembers.join('、')}`
+              : '',
+          ].filter(Boolean).join('\n')
+          : '',
+        failed: true,
       })
     }
     if (project && project.verifyRounds) {
@@ -3890,12 +4106,13 @@ export function createNativeApp(React, options = {}) {
     if (final || (project && project.phase === 'synthesizing')) {
       const running = !final || final.status === 'running'
       const failed = final && final.ok === false
+      const stopped = Boolean(project && (project.stopped || (final && final.stopped)))
       push({
         pulse: running,
         label: '主管',
         task: '汇总裁决',
-        status: running ? '汇总中…' : failed ? '失败' : seconds(final.ms),
-        detail: withText && !running && !failed && final.text ? final.text : '',
+        status: running ? '汇总中…' : stopped ? '已停止' : failed ? '失败' : seconds(final.ms),
+        detail: withText && !running && !failed && final.text ? final.text : (withText && stopped && final && final.text ? final.text : ''),
         failed,
       })
     }
@@ -3905,27 +4122,31 @@ export function createNativeApp(React, options = {}) {
   function peerTraceEntries(round, options = {}) {
     const collapsible = options.collapsible !== false
     const answers = Array.isArray(round && round.answers) ? round.answers : []
-    const entries = answers.map((answer) => ({
-      key: answer.id,
-      color: answer.color || '',
-      label: answer.label || answer.id || '成员',
-      task: answer.ok ? '回答' : '失败',
-      status: answer.ok ? seconds(answer.ms) : '失败',
-      detail: answer.ok ? (answer.text || '') : (answer.error || '失败'),
-      collapsible,
-      failed: !answer.ok,
-    }))
+    const entries = answers.map((answer) => {
+      const stopped = answer.aborted === true || answer.stopped === true || answer.errorKind === 'aborted'
+      return {
+        key: answer.id,
+        color: answer.color || '',
+        label: answer.label || answer.id || '成员',
+        task: stopped ? '回答（已停止）' : answer.ok ? '回答' : '失败',
+        status: stopped ? '已停止' : answer.ok ? seconds(answer.ms) : '失败',
+        detail: answer.text || (stopped ? '已停止' : (answer.error || '失败')),
+        collapsible,
+        failed: !answer.ok && !stopped,
+      }
+    })
     const host = round && round.host
     if (host) {
+      const stopped = host.aborted === true || host.stopped === true || host.errorKind === 'aborted'
       entries.push({
         key: `${host.id || 'host'}-host`,
         color: host.color || '',
         label: host.label || host.id || '主持人',
-        task: host.ok ? '主持人汇总' : '主持人失败',
-        status: host.ok ? seconds(host.ms) : '失败',
-        detail: host.ok ? (host.text || '') : (host.error || '失败'),
+        task: stopped ? '主持人汇总（已停止）' : host.ok ? '主持人汇总' : '主持人失败',
+        status: stopped ? '已停止' : host.ok ? seconds(host.ms) : '失败',
+        detail: host.text || (stopped ? '已停止' : (host.error || '失败')),
         collapsible,
-        failed: !host.ok,
+        failed: !host.ok && !stopped,
       })
     }
     if (!entries.length) {
@@ -4179,6 +4400,14 @@ export function createNativeApp(React, options = {}) {
     const [artifactPreview, setArtifactPreview] = useState(null)
     const [artifactPreviewLoading, setArtifactPreviewLoading] = useState(false)
     const [artifactRefreshKey, setArtifactRefreshKey] = useState(0)
+    const [artifactAddress, setArtifactAddress] = useState('')
+    const [artifactAddressDraft, setArtifactAddressDraft] = useState('')
+    const [artifactCopied, setArtifactCopied] = useState(false)
+    const [artifactUrlNonce, setArtifactUrlNonce] = useState(0)
+    const [artifactUrlFailed, setArtifactUrlFailed] = useState(false)
+    const [artifactTempOpen, setArtifactTempOpen] = useState(false)
+    const [artifactLinksOpen, setArtifactLinksOpen] = useState(true)
+    const [stopping, setStopping] = useState(false)
     const [busy, setBusy] = useState(false)
     const [error, setError] = useState('')
     const [stick, setStick] = useState(true)
@@ -4194,6 +4423,13 @@ export function createNativeApp(React, options = {}) {
     const taskFlushRef = useRef(0)
     const cardDeckIndexRef = useRef(0)
     const titleJobsRef = useRef(new Set())
+    const runRef = useRef(null)
+    const stopTimerRef = useRef(0)
+    const copyTimerRef = useRef(0)
+    const previewRequestRef = useRef(0)
+    const openLinkRef = useRef(null)
+    const artifactPreviewRef = useRef(null)
+    artifactPreviewRef.current = artifactPreview
 
     const bump = useCallback((save = false) => {
       if (save) saveSessions(storage, sessionsRef.current)
@@ -4481,12 +4717,15 @@ export function createNativeApp(React, options = {}) {
     }, [input])
 
     useEffect(() => {
+      previewRequestRef.current += 1
       setUsagePopup(null)
       setUsagePos(null)
       setApproxTip(null)
       setArtifactOpen(false)
       setArtifactPreview(null)
       setArtifactPreviewLoading(false)
+      setArtifactAddress('')
+      setArtifactTempOpen(false)
     }, [activeId])
 
     const closeUsage = useCallback(() => {
@@ -4682,21 +4921,320 @@ export function createNativeApp(React, options = {}) {
     const session = sessions.find((item) => item.id === activeId) || sessions[0] || null
     const rows = providers
     const targets = session ? effectiveSeatIds(session, rows) : []
-    const sessionWorkspace = session ? sessionWorkspacePath(harnessInfo && harnessInfo.workspace, session.id) : ''
+    const workspaceRoot = (harnessInfo && harnessInfo.workspace) || ''
+    const sessionWorkspace = session ? sessionWorkspacePath(workspaceRoot, session.id) : ''
     const artifactSessionId = session ? session.id : ''
     const members = targets.map((id) => rows.find((row) => row.id === id)).filter(Boolean)
+
+    // Roots used to turn a clicked link into the `{ scope, path }` pair the
+    // host /workspace/preview route expects. Session scope wins over workspace
+    // scope because the session directory lives inside the workspace.
+    const rootForScope = (scope) => {
+      if (scope === 'root') {
+        return (artifactData && artifactData.root && artifactScope === 'root' ? artifactData.root : '')
+          || workspaceRoot
+      }
+      return (artifactData && artifactData.sessionRoot)
+        || (artifactData && artifactData.root && artifactScope === 'session' ? artifactData.root : '')
+        || sessionWorkspace
+    }
+    const joinDisplay = (root, relative) => {
+      const rawRoot = String(root || '')
+      const parts = String(relative || '').split('/').filter(Boolean)
+      if (!rawRoot) return parts.join('/')
+      if (!parts.length) return rawRoot
+      if (/^[A-Za-z]:/u.test(rawRoot) || rawRoot.includes('\\')) {
+        return `${rawRoot.replace(/[\\/]+$/u, '').replace(/\//gu, '\\')}\\${parts.join('\\')}`
+      }
+      return `${rawRoot.replace(/\/+$/u, '')}/${parts.join('/')}`
+    }
+    const displayPathFor = (scope, relative) => joinDisplay(rootForScope(scope), relative)
+    const linkRoots = {
+      workspace: workspaceRoot,
+      sessionWorkspace,
+      sessionId: artifactSessionId,
+      extraSessionRoots: [
+        artifactData && artifactData.sessionRoot,
+        artifactScope === 'session' && artifactData ? artifactData.root : '',
+      ].filter(Boolean),
+      extraWorkspaceRoots: [
+        artifactScope === 'root' && artifactData ? artifactData.root : '',
+      ].filter(Boolean),
+    }
+    const listingRelative = artifactData && typeof artifactData.relative === 'string'
+      ? artifactData.relative
+      : artifactPath
+    const listingAddress = joinDisplay(rootForScope(artifactScope), listingRelative)
+    const artifactCurrentAddress = artifactPreview
+      ? (artifactPreview.kind === 'url'
+        ? artifactPreview.url
+        : (artifactPreview.absolute || displayPathFor(artifactPreview.scope || artifactScope, artifactPreview.path || '')))
+      : (artifactAddress || listingAddress)
+
+    const disposePreview = (preview) => {
+      if (preview && preview.kind === 'pdf' && typeof preview.url === 'string' && preview.url.startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(preview.url)
+        } catch {
+          /* already revoked */
+        }
+      }
+    }
+    const responseError = async (response) => {
+      try {
+        const data = await response.json()
+        if (data && typeof data.error === 'string' && data.error) return data.error
+      } catch {
+        /* not JSON */
+      }
+      return `HTTP ${response.status}`
+    }
+    const fetchPreviewResponse = async (scope, filePath) => {
+      const params = new URLSearchParams({ sessionId: session.id, scope, path: filePath })
+      const response = await fetch(`${apiBase}/workspace/preview?${params.toString()}`, { cache: 'no-store' })
+      if (!response.ok) throw new Error(await responseError(response))
+      return response
+    }
+    const buildPreview = async (scope, filePath, name, absolute, size) => {
+      const kind = previewKindForName(name)
+      const params = new URLSearchParams({ sessionId: session.id, scope, path: filePath })
+      if (kind === 'html') {
+        let html = ''
+        try {
+          const response = await fetchPreviewResponse(scope, filePath)
+          const contentType = (response.headers.get('content-type') || '').toLowerCase()
+          if (contentType.includes('application/json')) {
+            const data = await response.json().catch(() => null)
+            if (data && data.ok === false) throw new Error(data.error || 'HTML 预览失败')
+            throw new Error('预览接口没有返回 HTML')
+          }
+          html = await response.text()
+        } catch (err) {
+          // Old host builds do not expose /workspace/preview: fall back to the
+          // text returned by /workspace/file so HTML still renders in srcDoc.
+          const fallback = await requestJson(`/workspace/file?${params.toString()}`).catch(() => null)
+          if (fallback && fallback.kind === 'text') html = fallback.text || ''
+          else throw err
+        }
+        return { kind: 'html', name, path: filePath, scope, absolute, size, html, mime: 'text/html' }
+      }
+      if (kind === 'pdf' || kind === 'office') {
+        const response = await fetchPreviewResponse(scope, filePath)
+        const contentType = (response.headers.get('content-type') || '').toLowerCase()
+        if (contentType.includes('application/json')) {
+          const data = await response.json().catch(() => null)
+          throw new Error((data && data.error) || '文档预览失败')
+        }
+        const blob = await response.blob()
+        const url = URL.createObjectURL(blob)
+        return {
+          kind: 'pdf',
+          name,
+          path: filePath,
+          scope,
+          absolute,
+          size,
+          url,
+          mime: blob.type || 'application/pdf',
+          office: kind === 'office',
+        }
+      }
+      if (kind === 'image') {
+        return {
+          kind: 'image',
+          name,
+          path: filePath,
+          scope,
+          absolute,
+          size,
+          url: `${apiBase}/workspace/file?${params.toString()}`,
+        }
+      }
+      const data = await requestJson(`/workspace/file?${params.toString()}`)
+      if (data && data.kind === 'text') {
+        return {
+          kind: 'text',
+          name: data.name || name,
+          path: data.path || filePath,
+          scope,
+          absolute,
+          size: data.size,
+          text: data.text || '',
+          truncated: data.truncated === true,
+        }
+      }
+      if (data && data.kind === 'binary') {
+        return {
+          kind: 'binary',
+          name: data.name || name,
+          path: data.path || filePath,
+          scope,
+          absolute,
+          size: data.size,
+          mime: data.mime || '',
+        }
+      }
+      return {
+        kind: 'error',
+        name,
+        path: filePath,
+        scope,
+        absolute,
+        error: '暂不支持预览这个文件',
+        target: { scope, path: filePath, name, absolute, size },
+      }
+    }
+    const openFilePreview = async (target) => {
+      if (!session || !target) return
+      const scope = target.scope === 'root' ? 'root' : 'session'
+      const filePath = String(target.path || '').replace(/\\/gu, '/').replace(/^\/+/u, '')
+      if (!filePath) return
+      const name = target.name || basenameOf(filePath) || filePath
+      const absolute = target.absolute || displayPathFor(scope, filePath)
+      const requestId = previewRequestRef.current + 1
+      previewRequestRef.current = requestId
+      setArtifactOpen(true)
+      setArtifactError('')
+      setArtifactPreviewLoading(true)
+      setArtifactPreview({ kind: 'loading', name, path: filePath, scope, absolute })
+      setArtifactAddress(absolute)
+      setArtifactUrlFailed(false)
+      setArtifactTempOpen(false)
+      // Load the parent directory list alongside the preview.
+      setArtifactScope(scope)
+      setArtifactPath(parentDirectoryOf(filePath))
+      setArtifactRefreshKey((value) => value + 1)
+      try {
+        const preview = await buildPreview(scope, filePath, name, absolute, target.size)
+        if (previewRequestRef.current !== requestId) {
+          disposePreview(preview)
+          return
+        }
+        setArtifactPreview(preview)
+      } catch (err) {
+        if (previewRequestRef.current !== requestId) return
+        setArtifactPreview({
+          kind: 'error',
+          name,
+          path: filePath,
+          scope,
+          absolute,
+          error: String((err && err.message) || err || '读取文件失败'),
+          target: { scope, path: filePath, name, absolute, size: target.size },
+        })
+      } finally {
+        if (previewRequestRef.current === requestId) setArtifactPreviewLoading(false)
+      }
+    }
+    const openWebLink = (url) => {
+      const value = String(url || '').trim()
+      if (!/^https?:\/\//iu.test(value)) return
+      previewRequestRef.current += 1
+      if (!session) {
+        window.open(value, '_blank', 'noopener,noreferrer')
+        return
+      }
+      setArtifactOpen(true)
+      setArtifactError('')
+      setArtifactPreviewLoading(false)
+      setArtifactUrlFailed(false)
+      setArtifactUrlNonce((value) => value + 1)
+      setArtifactPreview({ kind: 'url', name: value, url: value, absolute: value, scope: artifactScope, path: '' })
+      setArtifactAddress(value)
+    }
+    const openResolvedFile = (resolved) => {
+      if (!session || !resolved || resolved.kind !== 'file') return
+      if (!resolved.ok) {
+        previewRequestRef.current += 1
+        setArtifactOpen(true)
+        setArtifactError('')
+        setArtifactPreviewLoading(false)
+        setArtifactPreview({
+          kind: 'error',
+          name: resolved.raw || '链接',
+          error: resolved.error || '无法打开这个链接',
+          absolute: resolved.raw || '',
+          scope: artifactScope,
+        })
+        setArtifactAddress(resolved.raw || '')
+        return
+      }
+      const filePath = String(resolved.path || '')
+      const trailingSlash = /[\\/]$/u.test(String(resolved.raw || ''))
+      if (!filePath || trailingSlash || looksLikeDirectoryPath(filePath)) {
+        previewRequestRef.current += 1
+        setArtifactOpen(true)
+        setArtifactScope(resolved.scope)
+        setArtifactPath(filePath)
+        setArtifactData(null)
+        setArtifactPreview(null)
+        setArtifactPreviewLoading(false)
+        setArtifactError('')
+        setArtifactTempOpen(false)
+        setArtifactAddress(resolved.absolute || filePath)
+        setArtifactRefreshKey((value) => value + 1)
+        return
+      }
+      openFilePreview({
+        scope: resolved.scope,
+        path: filePath,
+        name: basenameOf(filePath),
+        absolute: resolved.absolute,
+      })
+    }
+    const openLink = (target, kindHint) => {
+      const raw = String(target || '').trim()
+      if (!raw) return
+      const resolved = resolveLinkTarget(raw, linkRoots)
+      if (resolved.kind === 'url') {
+        openWebLink(resolved.url)
+        return
+      }
+      if (resolved.kind === 'file') {
+        openResolvedFile(resolved)
+        return
+      }
+      if (!session) return
+      setArtifactOpen(true)
+      setArtifactPreviewLoading(false)
+      setArtifactPreview({
+        kind: 'error',
+        name: raw,
+        error: '不支持的链接类型（仅支持 http/https 网页与本地文件路径）',
+        absolute: raw,
+        scope: artifactScope,
+      })
+      setArtifactAddress(raw)
+      void kindHint
+    }
+    openLinkRef.current = openLink
+    const stableOpenLink = useCallback((target, kind) => {
+      const handler = openLinkRef.current
+      if (typeof handler === 'function') handler(target, kind)
+    }, [])
+    const linkContextValue = useMemo(() => ({ openLink: stableOpenLink }), [stableOpenLink])
 
     useEffect(() => {
       if (!artifactOpen || !artifactSessionId) return undefined
       let cancelled = false
+      const scope = artifactScope
       setArtifactLoading(true)
       setArtifactError('')
-      const params = new URLSearchParams({ sessionId: artifactSessionId, scope: artifactScope })
+      const params = new URLSearchParams({ sessionId: artifactSessionId, scope })
       if (artifactPath) params.set('path', artifactPath)
       requestJson(`/workspace?${params.toString()}`)
         .then((data) => {
           if (cancelled) return
           setArtifactData(data)
+          // Keep a preview/URL address when one is open; otherwise show the
+          // real absolute directory path the host resolved.
+          if (!artifactPreviewRef.current) {
+            const root = scope === 'root'
+              ? ((data && data.root) || workspaceRoot)
+              : ((data && data.sessionRoot) || (data && data.root) || sessionWorkspace)
+            const relative = data && typeof data.relative === 'string' ? data.relative : artifactPath
+            setArtifactAddress(joinDisplay(root, relative))
+          }
         })
         .catch((err) => {
           if (cancelled) return
@@ -4709,132 +5247,224 @@ export function createNativeApp(React, options = {}) {
       return () => {
         cancelled = true
       }
-    }, [artifactOpen, artifactSessionId, artifactScope, artifactPath, artifactRefreshKey])
+    }, [artifactOpen, artifactSessionId, artifactScope, artifactPath, artifactRefreshKey, sessionWorkspace, workspaceRoot])
 
     useEffect(() => {
       if (!artifactOpen) return undefined
       const onKeyDown = (event) => {
-        if (event.key === 'Escape') {
-          setArtifactOpen(false)
-          setArtifactPreview(null)
+        if (event.key !== 'Escape') return
+        const target = event.target
+        if (target && target.closest && target.closest('.rtn-artifact-address-input')) {
+          setArtifactAddressDraft(artifactAddress)
+          return
         }
+        setArtifactOpen(false)
+        setArtifactPreview(null)
+        setArtifactPreviewLoading(false)
+        setArtifactAddress('')
+        setArtifactUrlFailed(false)
       }
       document.addEventListener('keydown', onKeyDown)
       return () => document.removeEventListener('keydown', onKeyDown)
-    }, [artifactOpen])
+    }, [artifactOpen, artifactAddress])
+
+    useEffect(() => {
+      setArtifactAddressDraft(artifactAddress)
+    }, [artifactAddress])
+
+    useEffect(() => () => {
+      disposePreview(artifactPreview)
+    }, [artifactPreview])
 
     const closeArtifacts = () => {
+      previewRequestRef.current += 1
       setArtifactOpen(false)
       setArtifactPreview(null)
       setArtifactPreviewLoading(false)
+      setArtifactError('')
+      setArtifactAddress('')
+      setArtifactUrlFailed(false)
+      setArtifactTempOpen(false)
     }
 
     const openArtifacts = () => {
+      previewRequestRef.current += 1
+      setArtifactScope('session')
+      setArtifactPath('')
+      setArtifactData(null)
       setArtifactPreview(null)
+      setArtifactPreviewLoading(false)
       setArtifactError('')
+      setArtifactAddress(sessionWorkspace)
+      setArtifactTempOpen(false)
       setArtifactOpen(true)
+      setArtifactRefreshKey((value) => value + 1)
     }
 
     const switchArtifactScope = (scope) => {
       if (scope === artifactScope) return
+      previewRequestRef.current += 1
       setArtifactScope(scope)
       setArtifactPath('')
       setArtifactData(null)
       setArtifactPreview(null)
       setArtifactPreviewLoading(false)
       setArtifactError('')
+      setArtifactTempOpen(false)
+      setArtifactAddress(scope === 'root' ? workspaceRoot : sessionWorkspace)
     }
 
     const navigateArtifact = (nextPath) => {
+      previewRequestRef.current += 1
       setArtifactPath(nextPath || '')
       setArtifactData(null)
       setArtifactPreview(null)
       setArtifactPreviewLoading(false)
       setArtifactError('')
+      setArtifactTempOpen(false)
+      setArtifactAddress(displayPathFor(artifactScope, nextPath || ''))
     }
 
-    const selectArtifactEntry = async (entry) => {
+    const selectArtifactEntry = (entry) => {
       if (!entry || !session) return
       if (entry.type === 'dir') {
-        setArtifactPreview(null)
-        setArtifactPreviewLoading(false)
-        setArtifactPath(entry.path || '')
+        navigateArtifact(entry.path || '')
         return
       }
-      const params = new URLSearchParams({
-        sessionId: session.id,
+      openFilePreview({
         scope: artifactScope,
         path: entry.path || entry.name || '',
+        name: entry.name,
+        size: entry.size,
       })
-      if (artifactIsImage(entry.name)) {
-        setArtifactPreviewLoading(false)
-        setArtifactPreview({
-          kind: 'image',
-          name: entry.name,
-          path: entry.path,
-          size: entry.size,
-          url: `${apiBase}/workspace/file?${params.toString()}`,
-        })
+    }
+
+    const refreshArtifacts = () => {
+      setArtifactRefreshKey((value) => value + 1)
+      const preview = artifactPreview
+      if (!preview || preview.kind === 'loading') return
+      if (preview.kind === 'url') {
+        setArtifactUrlFailed(false)
+        setArtifactUrlNonce((value) => value + 1)
         return
       }
-      setArtifactPreviewLoading(true)
-      setArtifactPreview(null)
-      try {
-        const data = await requestJson(`/workspace/file?${params.toString()}`)
-        if (data && data.kind === 'text') {
-          setArtifactPreview({
-            kind: 'text',
-            name: data.name || entry.name,
-            path: data.path || entry.path,
-            size: data.size,
-            text: data.text || '',
-            truncated: data.truncated === true,
-          })
-        } else if (data && data.kind === 'binary') {
-          setArtifactPreview({
-            kind: 'binary',
-            name: data.name || entry.name,
-            path: data.path || entry.path,
-            size: data.size,
-            mime: data.mime || '',
-          })
-        } else {
-          setArtifactPreview({ kind: 'error', name: entry.name, path: entry.path, error: '暂不支持预览这个文件' })
-        }
-      } catch (err) {
-        setArtifactPreview({
-          kind: 'error',
-          name: entry.name,
-          path: entry.path,
-          error: String((err && err.message) || err || '读取文件失败'),
+      if (preview.kind === 'error') {
+        if (preview.target && preview.target.path) openFilePreview(preview.target)
+        return
+      }
+      if (preview.path && preview.scope) {
+        openFilePreview({
+          scope: preview.scope,
+          path: preview.path,
+          name: preview.name,
+          absolute: preview.absolute,
         })
-      } finally {
-        setArtifactPreviewLoading(false)
       }
     }
 
     const openArtifactTarget = async () => {
       if (!session) return
-      const target = artifactPreview && artifactPreview.path
-        ? artifactPreview.path
-        : (artifactPath || '')
+      const preview = artifactPreview
+      if (preview && preview.kind === 'url') {
+        window.open(preview.url, '_blank', 'noopener,noreferrer')
+        return
+      }
+      let scope = artifactScope
+      let target = artifactPath || ''
+      if (preview && preview.kind !== 'loading') {
+        scope = preview.scope || scope
+        if (preview.kind === 'error') {
+          target = preview.target ? preview.target.path : (preview.path || '')
+        } else {
+          target = preview.path || ''
+        }
+      }
       try {
-        await requestJson('/workspace/open', {
-          sessionId: session.id,
-          scope: artifactScope,
-          path: target,
-        })
+        await requestJson('/workspace/open', { sessionId: session.id, scope, path: target })
         setArtifactError('')
       } catch (err) {
-        setArtifactError(String((err && err.message) || err || '打开目录失败'))
+        setArtifactPreview({
+          kind: 'error',
+          name: preview?.name || '打开失败',
+          path: preview?.path || '',
+          scope,
+          absolute: preview?.absolute || preview?.url || artifactAddress,
+          error: String((err && err.message) || err || '打开目录失败'),
+        })
       }
     }
 
-    const artifactDownloadUrl = (filePath) => {
+    const copyArtifactAddress = async () => {
+      const value = String(artifactCurrentAddress || artifactAddressDraft || '').trim()
+      if (!value) return
+      let copied = false
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          await navigator.clipboard.writeText(value)
+          copied = true
+        }
+      } catch {
+        /* fall through to execCommand */
+      }
+      if (!copied) {
+        try {
+          const area = document.createElement('textarea')
+          area.value = value
+          area.setAttribute('readonly', '')
+          area.style.position = 'fixed'
+          area.style.opacity = '0'
+          document.body.appendChild(area)
+          area.select()
+          copied = document.execCommand('copy')
+          document.body.removeChild(area)
+        } catch {
+          copied = false
+        }
+      }
+      if (!copied) return
+      setArtifactCopied(true)
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = 0
+        setArtifactCopied(false)
+      }, 1600)
+    }
+
+    const submitArtifactAddress = () => {
+      const raw = String(artifactAddressDraft || '').trim()
+      if (!raw) return
+      if (/^https?:\/\//iu.test(raw)) {
+        openWebLink(raw)
+        return
+      }
+      const resolved = resolveLinkTarget(raw, linkRoots)
+      if (resolved.kind === 'url') {
+        openWebLink(resolved.url)
+        return
+      }
+      if (resolved.kind === 'file' && resolved.ok) {
+        openResolvedFile(resolved)
+        return
+      }
+      previewRequestRef.current += 1
+      setArtifactOpen(true)
+      setArtifactError('')
+      setArtifactPreviewLoading(false)
+      setArtifactPreview({
+        kind: 'error',
+        name: raw,
+        error: resolved.error || '无法识别的地址（支持 http/https 网页、绝对路径与会话内相对路径）',
+        absolute: raw,
+        scope: artifactScope,
+      })
+      setArtifactAddress(raw)
+    }
+
+    const artifactDownloadUrl = (filePath, scopeOverride = artifactScope) => {
       if (!session || !filePath) return ''
       const params = new URLSearchParams({
         sessionId: session.id,
-        scope: artifactScope,
+        scope: scopeOverride === 'root' ? 'root' : 'session',
         path: filePath,
         download: '1',
       })
@@ -4981,7 +5611,90 @@ export function createNativeApp(React, options = {}) {
       }
     }
 
-    const runPeer = async (round, question, roundIndex, images = [], harnessBridge = null) => {
+    const postRunAbort = (runId) => {
+      const id = String(runId || '').trim()
+      if (!id) return Promise.resolve()
+      try {
+        return fetch(`${apiBase}/api/runs/abort`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ runId: id }),
+          keepalive: true,
+        }).catch(() => {})
+      } catch {
+        return Promise.resolve()
+      }
+    }
+
+    /** One AbortController + run registry per send/resume attempt. */
+    const beginRun = (round, existingRunId = '') => {
+      const controller = new AbortController()
+      const run = { round, controller, runId: existingRunId || '', stopping: false }
+      runRef.current = run
+      return run
+    }
+
+    const clearRun = (run) => {
+      if (stopTimerRef.current) {
+        clearTimeout(stopTimerRef.current)
+        stopTimerRef.current = 0
+      }
+      if (run && runRef.current === run) runRef.current = null
+      setStopping(false)
+    }
+
+    const handleRunStart = (round, runId) => {
+      const id = String(runId || '').trim()
+      if (!id) return
+      round.runId = id
+      const run = runRef.current
+      if (run && run.round === round) {
+        run.runId = id
+        // The user may have pressed stop before run-start arrived; now that the
+        // backend knows the run id, forward the abort request.
+        if (run.stopping || round.stopped) postRunAbort(id)
+      } else if (round.stopped) {
+        postRunAbort(id)
+      }
+      bump(true)
+    }
+
+    const requestStop = () => {
+      const run = runRef.current
+      const current = sessionsRef.current.find((item) => item.id === activeIdRef.current)
+        || sessionsRef.current[0]
+      const target = (run && run.round) || (current && current.rounds && current.rounds.slice(-1)[0]) || null
+      if (!run && !target) return
+      if (target) {
+        target.stopped = true
+        if (target.project && typeof target.project === 'object') target.project.stopped = true
+      }
+      if (run) {
+        run.stopping = true
+        // A resume run has no id until its run-start arrives; never send the
+        // abort for the previous checkpoint id.
+        const runId = run.runId || ''
+        if (runId) postRunAbort(runId)
+        if (stopTimerRef.current) clearTimeout(stopTimerRef.current)
+        // Give the backend stream one second to finish cleanly; otherwise abort
+        // the local fetch so a stuck connection cannot keep the UI busy.
+        stopTimerRef.current = setTimeout(() => {
+          stopTimerRef.current = 0
+          if (runRef.current === run && !run.controller.signal.aborted) {
+            try {
+              run.controller.abort()
+            } catch {
+              /* already aborted */
+            }
+          }
+        }, 1000)
+      }
+      setStopping(true)
+      bump(false)
+      scrollIfStick()
+    }
+
+    const runPeer = async (round, question, roundIndex, images = [], harnessBridge = null, controller = null) => {
       const body = {
         rounds: toRounds(historyFor(roundIndex)),
         question,
@@ -5000,9 +5713,14 @@ export function createNativeApp(React, options = {}) {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body),
+        ...(controller ? { signal: controller.signal } : {}),
       })
       if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`)
       await readEvents(response, (event) => {
+        if (event.type === 'run-start') {
+          handleRunStart(round, event.runId)
+          return
+        }
         if (event.type === 'reasoning-delta' || event.type === 'tool-call' || event.type === 'tool-result') {
           const target = (event.seatId && round.host && event.seatId === round.host.id)
             ? round.host
@@ -5111,12 +5829,19 @@ export function createNativeApp(React, options = {}) {
           return
         }
         if (event.type === 'failed') {
-          setError(event.error || '请求失败')
+          if (!round.stopped) setError(event.error || '请求失败')
+          return
+        }
+        if (event.type === 'all-done') {
+          if (event.stopped === true) round.stopped = true
+          if (event.aborted === true) round.aborted = true
+          bump(true)
+          return
         }
       })
     }
 
-    const runProject = async (round, question, roundIndex, resumeOptions = null, images = [], harnessBridge = null) => {
+    const runProject = async (round, question, roundIndex, resumeOptions = null, images = [], harnessBridge = null, controller = null) => {
       const project = round.project
       const body = {
         rounds: toRounds(historyFor(roundIndex)),
@@ -5139,6 +5864,7 @@ export function createNativeApp(React, options = {}) {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body),
+        ...(controller ? { signal: controller.signal } : {}),
       })
       if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`)
       await readEvents(response, (event) => {
@@ -5150,8 +5876,7 @@ export function createNativeApp(React, options = {}) {
           return
         }
         if (event.type === 'run-start') {
-          round.runId = event.runId
-          bump(true)
+          handleRunStart(round, event.runId)
           return
         }
         if (event.type === 'project-question') {
@@ -5207,8 +5932,31 @@ export function createNativeApp(React, options = {}) {
         }
         if (event.type === 'project-aborted') {
           const failure = event.failure || null
+          const stopped = event.stopped === true
+          const failures = Array.isArray(event.failures) ? event.failures : []
+          const failedMembers = normalizeFailedMembers(event)
           project.aborted = true
+          project.stopped = stopped
           project.failure = failure
+          project.failures = failures
+          project.failedMembers = failedMembers
+          if (stopped) round.stopped = true
+          for (const item of failures) {
+            if (!item || typeof item !== 'object') continue
+            pushMemberFailure(project, {
+              workerId: item.seatId || '',
+              workerLabel: item.label || '成员',
+              workerModel: item.model || '',
+              taskId: item.taskId || '',
+              taskTitle: item.taskTitle || '',
+              error: item.error || '',
+              errorKind: item.errorKind || '',
+              attempt: Number(item.attempt) || 0,
+              phase: item.phase || '',
+              failedMembers,
+              at: Date.now(),
+            })
+          }
           project.gate = null
           project.phase = 'done'
           project.leadLabel = event.leadLabel || project.leadLabel || '主管'
@@ -5216,8 +5964,11 @@ export function createNativeApp(React, options = {}) {
           project.final = {
             text: event.report || '',
             ok: false,
-            error: (failure && failure.error) || '本轮已中止',
+            error: stopped
+              ? '本轮已由用户停止'
+              : ((failure && failure.error) || '本轮已中止'),
             aborted: true,
+            stopped,
             failure,
             ms: 0,
             usage: null,
@@ -5254,32 +6005,64 @@ export function createNativeApp(React, options = {}) {
         }
         if (event.type === 'verify-start') {
           project.phase = 'verifying'
+          if (event.taskId) {
+            const task = (project.tasks || []).find((item) => item.id === event.taskId)
+            if (task) task.verifying = true
+          } else {
+            project.verifyActive = true
+          }
           bump(false)
           return
         }
         if (event.type === 'verify-done') {
-          project.verifyRounds = (project.verifyRounds || 0) + 1
           if (event.usage) {
             project.verifyUsage = Array.isArray(project.verifyUsage) ? project.verifyUsage : []
             project.verifyUsage.push(event.usage)
           }
-          const byId = new Map((event.verdicts || []).map((verdict) => [verdict.taskId, verdict]))
-          for (const task of project.tasks || []) {
-            const verdict = byId.get(task.id)
-            if (verdict) task.verdict = { pass: verdict.pass !== false, feedback: verdict.feedback || '' }
+          // The project runner verifies one task at a time:
+          //   { round, taskId, verdicts: [that task's verdict] }
+          // Old builds emitted one verify-done for all tasks; support both.
+          const verdicts = Array.isArray(event.verdicts) ? event.verdicts.slice() : []
+          if (!verdicts.length && event.verdict && typeof event.verdict === 'object') verdicts.push(event.verdict)
+          if (!verdicts.length && event.taskId && (event.pass !== undefined || event.feedback !== undefined)) {
+            verdicts.push({ taskId: event.taskId, pass: event.pass, feedback: event.feedback })
           }
-          project.phase = 'executing'
+          const round = Number(event.round)
+          for (const verdict of verdicts) {
+            if (!verdict || typeof verdict !== 'object') continue
+            const taskId = verdict.taskId || event.taskId
+            const task = (project.tasks || []).find((item) => item.id === taskId)
+            if (!task) continue
+            task.verdict = { pass: verdict.pass !== false, feedback: verdict.feedback || '' }
+            task.verifying = false
+            task.verifyRound = Number.isFinite(round) && round > 0
+              ? round
+              : Math.max(0, Math.min(9, (Number(task.verifyRound) || 0) + 1))
+            const maxRound = Math.max(Number(project.verifyRounds) || 0, task.verifyRound)
+            project.verifyRounds = Math.max(0, Math.min(9, maxRound))
+          }
+          if (!event.taskId) project.verifyActive = false
+          const stillVerifying = (project.tasks || []).some((task) => task.verifying)
+            || (!event.taskId && project.verifyActive === true)
+          project.phase = stillVerifying ? 'verifying' : 'executing'
           bump(true)
           return
         }
         if (event.type === 'task-rework') {
           const task = (project.tasks || []).find((item) => item.id === event.taskId)
           if (task) {
+            const round = Number(event.round)
             task.feedback = event.feedback || ''
             task.status = 'pending'
             task.text = ''
             task.steps = []
             task.reasoning = ''
+            task.retry = null
+            task.retrying = false
+            task.reassign = null
+            task.reworks = Number.isFinite(round) && round > 0
+              ? Math.max(1, Math.min(9, Math.round(round)))
+              : Math.min(9, (Number(task.reworks) || 0) + 1)
           }
           bump(true)
           return
@@ -5382,9 +6165,98 @@ export function createNativeApp(React, options = {}) {
           return
         }
         const task = (project.tasks || []).find((item) => item.id === event.taskId)
+        if (event.type === 'member-failed') {
+          const failedMembers = normalizeFailedMembers(event)
+          const entry = {
+            workerId: event.workerId || '',
+            workerLabel: event.label || event.workerLabel || '成员',
+            workerModel: event.model || event.workerModel || '',
+            taskId: event.taskId || '',
+            taskTitle: event.taskTitle || '',
+            error: event.error || '',
+            errorKind: event.errorKind || '',
+            attempt: Number(event.attempt) || 0,
+            phase: event.phase || '',
+            failedMembers,
+            at: Date.now(),
+          }
+          pushMemberFailure(project, entry)
+          if (task) task.memberFailure = entry
+          if (failedMembers.length) project.failedMembers = failedMembers
+          bump(true)
+          scrollIfStick()
+          return
+        }
+        if (event.type === 'task-retry' && task) {
+          const attempt = Number(event.attempt)
+          task.retry = {
+            attempt: Number.isFinite(attempt) && attempt > 0
+              ? Math.min(99, Math.round(attempt))
+              : (Number(task.attempts) || 1) + 1,
+            delayMs: Math.max(0, Number(event.delayMs) || 0),
+            error: event.error || '',
+            errorKind: event.errorKind || '',
+            at: Date.now(),
+          }
+          task.retryError = event.error || ''
+          task.retryErrorKind = event.errorKind || ''
+          task.status = 'pending'
+          task.ok = true
+          task.error = ''
+          task.steps = []
+          task.reasoning = ''
+          task.retrying = false
+          task.verifying = false
+          if (event.workerId) task.workerId = event.workerId
+          if (event.workerLabel) task.workerLabel = event.workerLabel
+          bump(true)
+          scrollIfStick()
+          return
+        }
+        if (event.type === 'task-reassign' && task) {
+          const actor = event.actor === 'lead' ? 'lead' : 'supervisor'
+          const failedMembers = normalizeFailedMembers(event)
+          const fromLabel = event.fromWorkerLabel || event.fromWorkerId || task.workerLabel || '原成员'
+          task.reassign = {
+            fromWorkerId: event.fromWorkerId || '',
+            fromWorkerLabel: event.fromWorkerLabel || '',
+            toWorkerId: event.toWorkerId || '',
+            toWorkerLabel: event.toWorkerLabel || '',
+            toWorkerModel: event.toWorkerModel || '',
+            toWorkerColor: event.toWorkerColor || '',
+            actor,
+            reason: event.reason || '',
+            attempt: Number(event.attempt) || 0,
+            failedMembers,
+            at: Date.now(),
+          }
+          task.reassignedFrom = fromLabel
+          task.takenOverByLead = actor === 'lead'
+          if (event.toWorkerId) task.workerId = event.toWorkerId
+          if (event.toWorkerLabel) task.workerLabel = event.toWorkerLabel
+          if (event.toWorkerModel) task.workerModel = event.toWorkerModel
+          if (event.toWorkerColor) task.workerColor = event.toWorkerColor
+          task.status = 'pending'
+          task.ok = true
+          task.error = ''
+          task.retry = null
+          task.retrying = false
+          task.verifying = false
+          task.steps = []
+          task.reasoning = ''
+          if (failedMembers.length) project.failedMembers = failedMembers
+          bump(true)
+          scrollIfStick()
+          return
+        }
         if (event.type === 'task-start' && task) {
           task.status = 'running'
           task.attempts = Number(event.attempt) || task.attempts + 1
+          if (event.workerId) task.workerId = event.workerId
+          if (event.workerLabel) task.workerLabel = event.workerLabel
+          if (event.workerModel) task.workerModel = event.workerModel
+          if (event.workerColor) task.workerColor = event.workerColor
+          const wasRetry = event.retry === true || Boolean(task.retry)
           if (task.attempts > 1) {
             task.text = ''
             task.ms = 0
@@ -5394,6 +6266,13 @@ export function createNativeApp(React, options = {}) {
             task.steps = []
             task.reasoning = ''
           }
+          if (task.retry) {
+            task.retryError = task.retry.error || ''
+            task.retryErrorKind = task.retry.errorKind || ''
+            task.retry = null
+          }
+          task.retrying = wasRetry
+          task.verifying = false
           bump(false)
           scrollIfStick()
           return
@@ -5415,9 +6294,12 @@ export function createNativeApp(React, options = {}) {
             text: result.ok ? (result.text || task.text) : task.text,
             ok: result.ok === true,
             error: result.error || '',
+            errorKind: result.errorKind || '',
             ms: result.ms || 0,
             usage: result.usage || null,
             context: result.context || null,
+            retrying: false,
+            verifying: false,
           })
           bump(true)
           return
@@ -5447,10 +6329,31 @@ export function createNativeApp(React, options = {}) {
         }
         if (event.type === 'all-done') {
           project.phase = 'done'
+          if (event.stopped === true) {
+            project.stopped = true
+            round.stopped = true
+          }
+          if (event.aborted === true) project.aborted = true
+          if (project.stopped && !project.final) {
+            project.aborted = true
+            project.final = {
+              text: '',
+              ok: false,
+              error: '本轮已由用户停止',
+              aborted: true,
+              stopped: true,
+              failure: null,
+              ms: 0,
+              usage: null,
+              context: null,
+              status: 'done',
+            }
+          }
           bump(true)
           return
         }
         if (event.type === 'failed') {
+          if (round.stopped) return
           const message = event.error || '请求失败'
           setError(message)
           if (!project.final) {
@@ -5463,32 +6366,91 @@ export function createNativeApp(React, options = {}) {
     }
 
     const finishRound = (round, projectMode) => {
+      if (round) round.endedAt = Date.now()
       if (projectMode) {
         const project = round.project
-        if (project && !project.gate && project.phase !== 'done') {
+        if (project && !project.gate) {
           project.phase = 'done'
           if (!project.final) {
-            project.final = {
-              text: '',
-              ok: false,
-              error: '没有收到主管的答案（上游可能中断）。',
-              ms: 0,
-              usage: null,
-              status: 'done',
+            if (project.stopped || round.stopped) {
+              project.aborted = true
+              project.stopped = true
+              project.final = {
+                text: '',
+                ok: false,
+                error: '本轮已由用户停止',
+                aborted: true,
+                stopped: true,
+                failure: null,
+                ms: 0,
+                usage: null,
+                context: null,
+                status: 'done',
+              }
+            } else if (project.aborted) {
+              project.final = {
+                text: '',
+                ok: false,
+                error: (project.failure && project.failure.error) || '本轮已中止',
+                aborted: true,
+                stopped: false,
+                failure: project.failure || null,
+                ms: 0,
+                usage: null,
+                context: null,
+                status: 'done',
+              }
+            } else {
+              project.final = {
+                text: '',
+                ok: false,
+                error: '没有收到主管的答案（上游可能中断）。',
+                ms: 0,
+                usage: null,
+                status: 'done',
+              }
             }
+          } else if (round.stopped || project.stopped) {
+            project.stopped = true
+            project.aborted = true
+            project.final.stopped = true
+            project.final.aborted = true
+            if (!project.final.error) project.final.error = '本轮已由用户停止'
           }
         }
       } else {
         for (const answer of round.answers || []) {
           if (!answer.pending) continue
           answer.pending = false
-          answer.ok = false
-          answer.error = '没有收到回答'
+          if (round.stopped) {
+            answer.stopped = true
+            if (answer.text) {
+              answer.ok = true
+              answer.error = ''
+            } else {
+              answer.ok = false
+              answer.error = '已停止'
+            }
+          } else {
+            answer.ok = false
+            answer.error = '没有收到回答'
+          }
         }
         if (round.host && round.host.pending) {
           round.host.pending = false
-          round.host.ok = false
-          round.host.error = '没有收到主持人的汇总'
+          if (round.stopped) {
+            round.host.stopped = true
+            if (round.host.text) {
+              round.host.ok = true
+              round.host.error = ''
+            } else {
+              round.host.ok = false
+              round.host.error = '已停止'
+            }
+          } else {
+            round.host.ok = false
+            round.host.error = '没有收到主持人的汇总'
+          }
         }
       }
     }
@@ -5496,6 +6458,7 @@ export function createNativeApp(React, options = {}) {
     const requestModelTitle = (target, round) => {
       if (!target || !round || !isDefaultSessionTitle(target.title)) return
       if (titleJobsRef.current.has(target.id)) return
+      if (round.stopped) return
       if (round.project && (round.project.aborted || round.project.gate || round.project.phase === 'awaiting_user')) return
       const originalTitle = target.title
       const question = String(round.content || '').trim().slice(0, 4000)
@@ -5632,6 +6595,7 @@ export function createNativeApp(React, options = {}) {
           answers: [],
           at: Date.now(),
           elapsedMs: 0,
+          stopped: false,
           project: {
             tasks: [],
             final: null,
@@ -5648,9 +6612,10 @@ export function createNativeApp(React, options = {}) {
             synthesisReasoning: '',
           },
         }
-        : { content: rawText, attachments: displayAttachments, answers: [], at: Date.now(), elapsedMs: 0 }
+        : { content: rawText, attachments: displayAttachments, answers: [], at: Date.now(), elapsedMs: 0, stopped: false }
       const roundIndex = current.rounds.length
       current.rounds.push(round)
+      const run = beginRun(round, round.runId || '')
       setInput('')
       setAttachments([])
       setAttachMenuOpen(false)
@@ -5669,18 +6634,27 @@ export function createNativeApp(React, options = {}) {
       try {
         harnessBridge = await openNativeHarnessBridge(activeHarnessPermission)
         const imagePayload = images.map((item) => ({ dataUrl: item.dataUrl }))
-        if (projectMode) await runProject(round, question, roundIndex, null, imagePayload, harnessBridge)
-        else await runPeer(round, question, roundIndex, imagePayload, harnessBridge)
+        if (projectMode) await runProject(round, question, roundIndex, null, imagePayload, harnessBridge, run.controller)
+        else await runPeer(round, question, roundIndex, imagePayload, harnessBridge, run.controller)
       } catch (err) {
-        setError(`请求失败：${err.message}`)
-        if (!projectMode) {
-          round.error = `请求失败：${err.message}`
+        const aborted = Boolean(err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'))
+        if (round.stopped || aborted) {
+          // The user asked to stop: finishRound renders the stopped card / tags
+          // instead of a scary "请求失败" banner.
+          round.stopped = true
+          if (round.project) round.project.stopped = true
+        } else {
+          setError(`请求失败：${err.message}`)
+          if (!projectMode) {
+            round.error = `请求失败：${err.message}`
+          }
         }
       } finally {
         closeNativeHarnessBridge(harnessBridge)
         round.elapsedMs = (Number(round.elapsedMs) || 0) + Math.max(0, Date.now() - timingStart)
         finishRound(round, projectMode)
         requestModelTitle(current, round)
+        clearRun(run)
         setArtifactRefreshKey((value) => value + 1)
         setBusy(false)
         bump(true)
@@ -5701,20 +6675,28 @@ export function createNativeApp(React, options = {}) {
       setPermissionMenuOpen(false)
       const timingStart = Date.now()
       let harnessBridge = null
+      const run = beginRun(round, '')
       try {
         harnessBridge = await openNativeHarnessBridge(activeHarnessPermission)
         await runProject(round, round.content || '', roundIndex, {
           resumeRunId: round.runId,
           clarifyAnswers: answers,
           gateId: gate.id,
-        }, imagesOfRound(round), harnessBridge)
+        }, imagesOfRound(round), harnessBridge, run.controller)
       } catch (err) {
-        setError(`继续运行失败：${err.message}`)
+        const aborted = Boolean(err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'))
+        if (round.stopped || aborted) {
+          round.stopped = true
+          if (round.project) round.project.stopped = true
+        } else {
+          setError(`继续运行失败：${err.message}`)
+        }
       } finally {
         closeNativeHarnessBridge(harnessBridge)
         round.elapsedMs = (Number(round.elapsedMs) || 0) + Math.max(0, Date.now() - timingStart)
         finishRound(round, true)
         requestModelTitle(current, round)
+        clearRun(run)
         setArtifactRefreshKey((value) => value + 1)
         setBusy(false)
         bump(true)
@@ -5932,8 +6914,19 @@ export function createNativeApp(React, options = {}) {
     const roundMeta = (round, index, visible) => {
       if (!visible) return null
       const usage = roundUsage(round, rows)
-      const elapsed = Number(round.elapsedMs) || 0
-      if (!usage.totals.requests && !elapsed) return null
+      const elapsed = Number(round.elapsedMs ?? round.elapsed) || 0
+      const endedAt = Number(round.endedAt)
+        || (round.at && elapsed ? Number(round.at) + elapsed : 0)
+      const project = round.project || null
+      const stopped = round.stopped === true
+        || Boolean(project && (project.stopped || (project.final && project.final.stopped)))
+      const aborted = !stopped && (
+        round.aborted === true
+        || Boolean(project && (project.aborted || (project.final && project.final.aborted)))
+      )
+      const endClock = endedAt ? formatClock(endedAt) : ''
+      if (!usage.totals.requests && !elapsed && !endClock) return null
+      const endLabel = stopped ? '已停止于' : aborted ? '中止于' : '完成于'
       return h('div', { className: 'rtn-round-meta' },
         usage.totals.requests
           ? h('button', {
@@ -5951,6 +6944,12 @@ export function createNativeApp(React, options = {}) {
           )
           : null,
         elapsed ? h('span', { className: 'rtn-round-duration' }, seconds(elapsed)) : null,
+        endClock
+          ? h('span', {
+            className: `rtn-round-time${stopped ? ' stopped' : aborted ? ' aborted' : ''}`,
+            title: `本轮${endLabel.replace('于', '')}：${new Date(endedAt).toLocaleString('zh-CN')}`,
+          }, `${endLabel} ${endClock}`)
+          : null,
       )
     }
 
@@ -5983,7 +6982,8 @@ export function createNativeApp(React, options = {}) {
     }
 
     const answerCard = (answer) => {
-      const failed = answer.ok === false
+      const stopped = answer.aborted === true || answer.stopped === true || answer.errorKind === 'aborted'
+      const failed = answer.ok === false && !stopped
       return h('article', {
         className: 'card',
         'data-seat': answer.id,
@@ -5994,21 +6994,25 @@ export function createNativeApp(React, options = {}) {
           h('strong', null, answer.label || answer.id || '成员'),
           answer.model ? h('span', { className: 'note' }, answer.model) : null,
           h('span', { className: 'meta' }, seconds(answer.ms)),
+          stopped ? h('span', { className: 'rtn-stopped-tag' }, '已停止') : null,
         ),
-        h('div', { className: `body${failed ? ' failed' : ''}` },
+        h('div', { className: `body${failed ? ' failed' : ''}${stopped ? ' rtn-stopped-body' : ''}` },
           failed
             ? (answer.error || '失败')
             : answer.pending && !answer.text
               ? '…'
               : answer.text
                 ? h(Markdown, { text: answer.text })
-                : '',
+                : stopped
+                  ? '已停止'
+                  : '',
         ),
       )
     }
 
     const hostCard = (host) => {
-      const failed = host.ok === false
+      const stopped = host.aborted === true || host.stopped === true || host.errorKind === 'aborted'
+      const failed = host.ok === false && !stopped
       return h('article', {
         className: 'card host-summary',
         'data-seat': host.id,
@@ -6020,15 +7024,18 @@ export function createNativeApp(React, options = {}) {
           h('span', { className: 'note' }, '会议主持人'),
           host.model ? h('span', { className: 'note' }, host.model) : null,
           h('span', { className: 'meta' }, seconds(host.ms)),
+          stopped ? h('span', { className: 'rtn-stopped-tag' }, '已停止') : null,
         ),
-        h('div', { className: `body${failed ? ' failed' : ''}` },
+        h('div', { className: `body${failed ? ' failed' : ''}${stopped ? ' rtn-stopped-body' : ''}` },
           failed
             ? (host.error || '失败')
             : host.pending && !host.text
               ? '…'
               : host.text
                 ? h(Markdown, { text: host.text })
-                : '',
+                : stopped
+                  ? '已停止'
+                  : '',
         ),
       )
     }
@@ -6155,6 +7162,11 @@ export function createNativeApp(React, options = {}) {
         const open = Boolean(thinkingRows[key])
         const rolling = taskRollingSummary(task)
         const failed = task.status === 'error' || task.ok === false
+        const formatLabel = taskFormatLabel(task)
+        const reassignLabel = taskReassignLabel(task)
+        const retryLabel = task.retry
+          ? retryDelayText(task.retry)
+          : (task.status === 'running' && task.retrying ? '重试执行中' : '')
         return h('div', {
           className: `rtn-thinking-item${task.status === 'running' ? ' active' : ''}${failed ? ' failed' : ''}${open ? ' open' : ''}`,
           key,
@@ -6170,7 +7182,11 @@ export function createNativeApp(React, options = {}) {
             ),
             h('span', { className: 'rtn-thinking-worker' }, task.workerLabel || task.workerId || '成员'),
             h('span', { className: 'rtn-thinking-task' }, task.title || '子任务'),
-            task.deliverable === 'file' ? h('span', { className: 'rtn-thinking-tag' }, '文件') : null,
+            formatLabel ? h('span', { className: 'rtn-thinking-tag' }, formatLabel) : null,
+            reassignLabel
+              ? h('span', { className: `rtn-thinking-tag reassign${task.reassign && task.reassign.actor === 'lead' ? ' takeover' : ''}` }, reassignLabel)
+              : null,
+            retryLabel ? h('span', { className: 'rtn-thinking-tag retry' }, '重试') : null,
             h('span', { className: 'rtn-thinking-status' }, taskTraceStatus(task)),
             h('span', { className: 'rtn-thinking-row-caret', 'aria-hidden': true }, open ? '▾' : '▸'),
           ),
@@ -6180,6 +7196,48 @@ export function createNativeApp(React, options = {}) {
                 h('span', { className: 'rtn-thinking-roll-label' }, '滚动摘要'),
                 h('span', null, rolling || (task.status === 'pending' ? '等待执行' : '还没有过程信息')),
               ),
+              task.reassign
+                ? h('div', { className: 'rtn-thinking-reassign' },
+                  h('span', null, reassignLabel || '改派'),
+                  h('div', null,
+                    `${task.reassign.fromWorkerLabel || task.reassignedFrom || '原成员'} → ${task.reassign.toWorkerLabel || task.workerLabel || '新成员'}`,
+                    ` · ${task.reassign.reason || (task.reassign.actor === 'lead' ? '由主管接管' : '由主管改派')}`,
+                  ),
+                  task.reassign.failedMembers && task.reassign.failedMembers.length
+                    ? h('div', { className: 'rtn-thinking-failed-members' }, `已失败成员：${task.reassign.failedMembers.join('、')}`)
+                    : null,
+                )
+                : null,
+              task.retry
+                ? h('div', { className: 'rtn-thinking-retry' },
+                  h('span', null, '等待重试'),
+                  h('div', null,
+                    `第 ${task.retry.attempt || (Number(task.attempts) || 1) + 1} 次尝试 · ${retryDelayText(task.retry)}`,
+                    task.retry.error ? ` · ${task.retry.error}` : '',
+                    task.retry.errorKind ? `（${task.retry.errorKind}）` : '',
+                  ),
+                )
+                : null,
+              task.status === 'running' && task.retrying
+                ? h('div', { className: 'rtn-thinking-retry' },
+                  h('span', null, '重试执行中'),
+                  h('div', null,
+                    `第 ${task.attempts || 2} 次尝试`,
+                    task.retryError ? ` · 上次失败：${task.retryError}` : '',
+                    task.retryErrorKind ? `（${task.retryErrorKind}）` : '',
+                  ),
+                )
+                : null,
+              task.memberFailure
+                ? h('div', { className: 'rtn-thinking-member-failure' },
+                  h('span', null, '成员失败'),
+                  h('div', null,
+                    `${task.memberFailure.workerLabel || task.memberFailure.workerId || '成员'}${task.memberFailure.workerModel ? `（${task.memberFailure.workerModel}）` : ''}`,
+                    task.memberFailure.errorKind ? ` · [${task.memberFailure.errorKind}]` : '',
+                    task.memberFailure.error ? ` · ${task.memberFailure.error}` : '',
+                  ),
+                )
+                : null,
               ...renderThinkingSteps(task.steps, key, { reasoning: task.reasoning }),
               task.feedback
                 ? h('div', { className: 'rtn-thinking-feedback' },
@@ -6200,6 +7258,30 @@ export function createNativeApp(React, options = {}) {
             : null,
         )
       })
+      const failureNodes = []
+      const memberFailures = Array.isArray(project.memberFailures) ? project.memberFailures : []
+      if (memberFailures.length) {
+        failureNodes.push(h('div', { className: 'rtn-thinking-failures', key: 'thinking-member-failures' },
+          h('div', { className: 'rtn-thinking-failures-head' },
+            h('span', null, '成员失败记录'),
+            h('span', { className: 'rtn-thinking-failures-count' }, `${memberFailures.length} 次`),
+          ),
+          ...memberFailures.slice(-5).reverse().map((item, index) => h('div', {
+            className: 'rtn-thinking-failure-row',
+            key: `failure-${index}`,
+          },
+            h('strong', null, item.workerLabel || item.workerId || '成员'),
+            h('span', null, [
+              item.errorKind ? `[${item.errorKind}]` : '',
+              item.error || (item.taskTitle ? `任务「${item.taskTitle}」失败` : '执行失败'),
+            ].filter(Boolean).join(' ')),
+            item.taskTitle ? h('small', null, `任务：${item.taskTitle}`) : null,
+            item.failedMembers && item.failedMembers.length
+              ? h('small', null, `已失败成员：${item.failedMembers.join('、')}`)
+              : null,
+          )),
+        ))
+      }
       const verifyNodes = []
       if (hasVerify) {
         verifyNodes.push(h('div', { className: `rtn-thinking-item${verifyOpen ? ' open' : ''}`, key: 'thinking-verify' },
@@ -6278,10 +7360,14 @@ export function createNativeApp(React, options = {}) {
           ? h('div', { className: 'rtn-thinking-body' },
             ...planNodes,
             ...taskNodes,
+            ...failureNodes,
             ...verifyNodes,
             ...synthNodes,
             tasks.some((task) => task.status === 'pending') && !tasks.some((task) => task.status === 'running')
-              ? h('div', { className: 'rtn-thinking-waiting' }, '等待执行结果…')
+              ? h('div', { className: 'rtn-thinking-waiting' },
+                tasks.some((task) => task.retry)
+                  ? '等待重试…'
+                  : '等待执行结果…')
               : null,
           )
           : null,
@@ -6295,6 +7381,8 @@ export function createNativeApp(React, options = {}) {
       const phase = project.phase
       const finalRunning = Boolean(final && final.status === 'running')
       const running = !gate && phase !== 'done' && (!final || finalRunning)
+      const stoppedFinal = Boolean(project.stopped || (final && final.stopped))
+      const abortedFinal = Boolean(project.aborted || (final && final.aborted))
       let body
       if (gate) {
         body = h(GateCard, {
@@ -6305,21 +7393,27 @@ export function createNativeApp(React, options = {}) {
         })
       } else if (final) {
         const failed = final.ok === false
-        const aborted = Boolean(project.aborted || final.aborted)
+        const stopped = stoppedFinal
+        const aborted = abortedFinal
         body = aborted
-          ? h('article', { className: 'card project-final project-aborted-card', role: 'alert' },
+          ? h('article', { className: `card project-final project-aborted-card${stopped ? ' project-stopped-card' : ''}`, role: 'alert' },
             h('div', { className: 'rtn-abort-head' },
-              h('span', { className: 'rtn-abort-glyph', 'aria-hidden': true }, '!'),
+              h('span', { className: 'rtn-abort-glyph', 'aria-hidden': true }, stopped ? '■' : '!'),
               h('div', { className: 'rtn-abort-copy' },
-                h('strong', null, '主管中止报告'),
-                h('span', null, '本轮已停止 · 未继续执行 / 未返工 / 未再次汇总'),
+                h('strong', null, stopped ? '本轮已由用户停止' : '主管中止报告'),
+                h('span', null, stopped
+                  ? '已停止 · 未继续执行 / 未返工 / 未再次汇总'
+                  : '本轮已中止 · 未继续执行 / 未返工 / 未再次汇总'),
               ),
             ),
             h('div', { className: 'rtn-abort-body' },
               final.text
                 ? h(Markdown, { text: final.text })
-                : (final.error || '本轮已中止。'),
+                : (stopped ? '本轮已由用户停止，未继续执行。' : (final.error || '本轮已中止。')),
             ),
+            project.failedMembers && project.failedMembers.length
+              ? h('div', { className: 'rtn-abort-failed-members' }, `已失败成员：${project.failedMembers.join('、')}`)
+              : null,
             h('div', { className: 'project-answer-meta' }, project.leadModel || project.leadLabel || '主管'),
           )
           : h('article', { className: 'card project-final' },
@@ -6340,7 +7434,7 @@ export function createNativeApp(React, options = {}) {
       return h('div', { className: 'round project-round', key: `round-${index}` },
         questionNode(round),
         round.error ? h('div', { className: 'rtn-round-error' }, round.error) : null,
-        running ? projectThinkingNode(project) : null,
+        (running || abortedFinal) ? projectThinkingNode(project) : null,
         body,
         roundMeta(round, index, !gate && (phase === 'done' || phase === undefined)),
       )
@@ -6354,7 +7448,7 @@ export function createNativeApp(React, options = {}) {
         round.error ? h('div', { className: 'rtn-round-error' }, round.error) : null,
         (round.answers || []).length
           ? h('div', { className: 'answers' }, ...round.answers.map((answer) => answerCard(answer)))
-          : h('div', { className: 'pending' }, busy ? '桌上正在回答…' : '没有回答'),
+          : h('div', { className: 'pending' }, busy ? '桌上正在回答…' : (round.stopped ? '已停止' : '没有回答')),
         round.host ? hostCard(round.host) : null,
         roundMeta(round, index, done),
       )
@@ -6520,11 +7614,26 @@ export function createNativeApp(React, options = {}) {
       }, '此金额为大约金额，并非准确数额')
       : null
 
-    const artifactDrawerNode = (() => {
+    const sessionLinkSignature = [
+      session ? session.id : '',
+      sessionRounds.length,
+      lastRound ? (lastRound.endedAt || 0) : 0,
+      artifactRefreshKey,
+      sessionWorkspace,
+      workspaceRoot,
+      artifactData && artifactData.sessionRoot ? artifactData.sessionRoot : '',
+      artifactData && artifactData.root ? artifactData.root : '',
+    ].join('|')
+    const sessionLinks = useMemo(() => {
+      if (!artifactOpen || !session) return []
+      return collectSessionLinks(sessionRounds, linkRoots)
+    }, [artifactOpen, session, sessionLinkSignature])
+
+    const artifactSidebarNode = (() => {
       if (!artifactOpen || !session) return null
       const entries = Array.isArray(artifactData && artifactData.entries) ? artifactData.entries : []
       const currentRoot = (artifactData && artifactData.root)
-        || (artifactScope === 'session' ? sessionWorkspace : (harnessInfo && harnessInfo.workspace) || '')
+        || (artifactScope === 'session' ? sessionWorkspace : workspaceRoot)
       const sessionRoot = (artifactData && artifactData.sessionRoot) || sessionWorkspace
       const relative = artifactData && artifactData.relative ? artifactData.relative : ''
       const rootLabel = artifactScope === 'root' ? '工作区' : '本会话'
@@ -6549,9 +7658,19 @@ export function createNativeApp(React, options = {}) {
           onClick: () => navigateArtifact(prefix),
         }, part))
       }
-      const listNodes = entries.map((entry) => {
+      // Keep `_tmp_*` scratch files and dotfiles out of the first screen; they
+      // stay one click away under the "临时文件" toggle.
+      const normalEntries = []
+      const tempEntries = []
+      for (const entry of entries) {
+        const name = String(entry.name || '')
+        if (name.startsWith('_') || name.startsWith('.')) tempEntries.push(entry)
+        else normalEntries.push(entry)
+      }
+      const entryRow = (entry) => {
         const isDir = entry.type === 'dir'
-        const selected = Boolean(artifactPreview && artifactPreview.path === entry.path)
+        const selected = Boolean(artifactPreview && artifactPreview.path === entry.path
+          && (artifactPreview.scope || artifactScope) === artifactScope)
         return h('button', {
           type: 'button',
           className: `rtn-artifact-row${isDir ? ' is-dir' : ''}${selected ? ' selected' : ''}`,
@@ -6572,63 +7691,324 @@ export function createNativeApp(React, options = {}) {
           ),
           isDir ? h('span', { className: 'rtn-artifact-row-arrow', 'aria-hidden': true }, '›') : null,
         )
+      }
+      const listNodes = normalEntries.map(entryRow)
+      const tempNodes = tempEntries.map(entryRow)
+      const tempToggle = tempEntries.length
+        ? h('button', {
+          type: 'button',
+          key: 'artifact-temp-toggle',
+          className: `rtn-artifact-temp-toggle${artifactTempOpen ? ' open' : ''}`,
+          'aria-expanded': artifactTempOpen,
+          onClick: () => setArtifactTempOpen((value) => !value),
+        },
+          h('span', null, artifactTempOpen ? '收起临时文件' : '临时文件'),
+          h('span', { className: 'rtn-artifact-temp-count' }, `${tempEntries.length} 项`),
+          h('span', { className: 'rtn-artifact-temp-caret', 'aria-hidden': true }, artifactTempOpen ? '▾' : '▸'),
+        )
+        : null
+      const visibleLinks = sessionLinks.slice(0, 24)
+      const linkNodes = visibleLinks.map((link, index) => {
+        const isUrl = link.kind === 'url'
+        const resolved = link.resolved || {}
+        const main = isUrl
+          ? (resolved.url || link.raw)
+          : (resolved.ok ? (resolved.path || '（根目录）') : link.raw)
+        const metaBits = [`第 ${link.roundIndex + 1} 轮`, link.speaker].filter(Boolean)
+        if (!isUrl && resolved.ok) metaBits.push(resolved.scope === 'root' ? '工作区' : '本会话')
+        if (!isUrl && link.label && link.label !== link.raw && link.label !== main) metaBits.push(link.label)
+        if (resolved.ok === false) metaBits.push('无法定位')
+        return h('button', {
+          type: 'button',
+          className: `rtn-artifact-link${isUrl ? ' is-url' : ''}${resolved.ok === false ? ' is-invalid' : ''}`,
+          key: link.key || `link-${index}`,
+          title: isUrl ? (resolved.url || link.raw) : (resolved.ok ? resolved.absolute : link.raw),
+          onClick: () => openLink(link.raw, link.kind),
+        },
+          h('span', { className: 'rtn-artifact-link-glyph' },
+            isUrl
+              ? h(GlobeIcon, { className: 'rtn-artifact-link-icon' })
+              : h(FileIcon, { className: 'rtn-artifact-link-icon' }),
+          ),
+          h('span', { className: 'rtn-artifact-link-main' },
+            h('span', { className: 'rtn-artifact-link-name' }, main),
+            h('span', { className: 'rtn-artifact-link-meta' }, metaBits.join(' · ')),
+          ),
+          h('span', { className: 'rtn-artifact-link-arrow', 'aria-hidden': true }, '↗'),
+        )
       })
+      const linksSection = h('div', { className: 'rtn-artifact-links' },
+        h('button', {
+          type: 'button',
+          className: 'rtn-artifact-links-head',
+          'aria-expanded': artifactLinksOpen,
+          onClick: () => setArtifactLinksOpen((value) => !value),
+        },
+          h('span', { className: 'rtn-artifact-links-title' },
+            h(LinkIcon, { className: 'rtn-artifact-links-icon' }),
+            '对话中的链接',
+          ),
+          h('span', { className: 'rtn-artifact-links-count' }, `${sessionLinks.length} 个`),
+          h('span', { className: 'rtn-artifact-links-caret', 'aria-hidden': true }, artifactLinksOpen ? '▾' : '▸'),
+        ),
+        artifactLinksOpen
+          ? h('div', { className: 'rtn-artifact-links-body' },
+            linkNodes.length
+              ? h(React.Fragment, null,
+                h('div', { className: 'rtn-artifact-links-list' }, ...linkNodes),
+                sessionLinks.length > visibleLinks.length
+                  ? h('div', { className: 'rtn-artifact-links-more' }, `只显示最近 ${visibleLinks.length} 个，共 ${sessionLinks.length} 个`)
+                  : null,
+              )
+              : h('div', { className: 'rtn-artifact-links-empty' }, '这一轮对话里还没有可点击的网页或文件路径。'),
+          )
+          : null,
+      )
+      const addressBar = h('div', { className: 'rtn-artifact-address' },
+        h('div', { className: 'rtn-artifact-address-box' },
+          h('input', {
+            type: 'text',
+            className: 'rtn-artifact-address-input',
+            value: artifactAddressDraft,
+            spellCheck: false,
+            placeholder: '粘贴文件绝对路径、会话内相对路径或 https:// 网址，回车打开',
+            'aria-label': '当前地址，回车打开',
+            onChange: (event) => setArtifactAddressDraft(event.target.value),
+            onKeyDown: (event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault()
+                submitArtifactAddress()
+              } else if (event.key === 'Escape') {
+                event.preventDefault()
+                event.stopPropagation()
+                setArtifactAddressDraft(artifactCurrentAddress)
+              }
+            },
+          }),
+          h('button', {
+            type: 'button',
+            className: `rtn-artifact-icon-btn${artifactCopied ? ' copied' : ''}`,
+            title: artifactCopied ? '已复制' : '复制地址',
+            'aria-label': '复制地址',
+            onClick: copyArtifactAddress,
+          }, artifactCopied ? '✓' : h(CopyIcon)),
+        ),
+        h('div', { className: 'rtn-artifact-address-actions' },
+          h('button', {
+            type: 'button',
+            className: 'rtn-artifact-icon-btn',
+            title: artifactPreview && artifactPreview.kind === 'url' ? '在浏览器打开' : '在资源管理器中打开',
+            'aria-label': artifactPreview && artifactPreview.kind === 'url' ? '在浏览器打开' : '在资源管理器中打开',
+            onClick: openArtifactTarget,
+          }, artifactPreview && artifactPreview.kind === 'url' ? h(GlobeIcon) : h(OpenFolderIcon)),
+          h('button', {
+            type: 'button',
+            className: 'rtn-artifact-icon-btn',
+            title: '刷新',
+            'aria-label': '刷新列表与预览',
+            onClick: refreshArtifacts,
+          }, h(RefreshIcon)),
+          h('button', {
+            type: 'button',
+            className: 'rtn-artifact-icon-btn close',
+            title: '关闭',
+            'aria-label': '关闭预览栏',
+            onClick: closeArtifacts,
+          }, h(CloseIcon)),
+        ),
+      )
       let previewNode
-      if (artifactPreviewLoading) {
+      const previewKind = artifactPreview ? artifactPreview.kind : ''
+      const loadingPreview = artifactPreviewLoading || previewKind === 'loading'
+      if (loadingPreview) {
         previewNode = h('div', { className: 'rtn-artifact-empty' },
           h('span', { className: 'rtn-artifact-spinner' }),
           h('strong', null, '读取中…'),
           h('p', null, '正在打开文件内容'),
         )
-      } else if (artifactPreview) {
-        const downloadHref = artifactPreview.path ? artifactDownloadUrl(artifactPreview.path) : ''
-        const previewHead = h('div', { className: 'rtn-artifact-preview-head' },
-          h('div', { className: 'rtn-artifact-preview-copy' },
-            h('strong', null, artifactPreview.name || '文件'),
-            h('span', null, [artifactPreview.path || '', artifactPreview.size ? formatBytes(artifactPreview.size) : ''].filter(Boolean).join(' · ')),
-          ),
-          h('div', { className: 'rtn-artifact-preview-actions' },
-            downloadHref
-              ? h('a', {
+      } else if (previewKind === 'url' && artifactPreview) {
+        const url = artifactPreview.url
+        const openInBrowser = () => window.open(url, '_blank', 'noopener,noreferrer')
+        previewNode = h('div', { className: 'rtn-artifact-preview rtn-artifact-preview-url' },
+          artifactUrlFailed
+            ? h('div', { className: 'rtn-artifact-empty' },
+              h('span', { className: 'rtn-artifact-big-glyph' }, h(GlobeIcon, { className: 'rtn-artifact-big-icon' })),
+              h('strong', null, '该网页拒绝在预览栏中显示'),
+              h('p', null, '目标站点可能通过 X-Frame-Options 或 CSP 禁止被嵌入；请改为在浏览器中打开。'),
+              h('div', { className: 'rtn-artifact-empty-actions' },
+                h('button', { type: 'button', className: 'rtn-artifact-text-btn primary', onClick: openInBrowser },
+                  h(GlobeIcon), h('span', null, '在浏览器打开')),
+              ),
+            )
+            : h(React.Fragment, null,
+              h('div', { className: 'rtn-artifact-url-notice' },
+                h('span', null, '网页在内嵌预览中打开；若显示空白，通常是站点禁止被嵌入（X-Frame-Options / CSP）。'),
+                h('button', { type: 'button', className: 'rtn-artifact-url-open', onClick: openInBrowser }, '在浏览器打开'),
+              ),
+              h('div', { className: 'rtn-artifact-frame-wrap' },
+                h('iframe', {
+                  key: `url-${artifactUrlNonce}`,
+                  className: 'rtn-artifact-frame rtn-artifact-url-frame',
+                  title: artifactPreview.name || '网页预览',
+                  src: url,
+                  sandbox: 'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals',
+                  referrerPolicy: 'no-referrer',
+                  onError: () => setArtifactUrlFailed(true),
+                }),
+              ),
+            ),
+        )
+      } else if (previewKind === 'html' && artifactPreview) {
+        previewNode = h('div', { className: 'rtn-artifact-preview' },
+          h('div', { className: 'rtn-artifact-preview-head' },
+            h('div', { className: 'rtn-artifact-preview-copy' },
+              h('strong', null, artifactPreview.name || 'HTML 页面'),
+              h('span', null, ['HTML · sandbox 内嵌', artifactPreview.size ? formatBytes(artifactPreview.size) : '', artifactPreview.path || ''].filter(Boolean).join(' · ')),
+            ),
+            h('div', { className: 'rtn-artifact-preview-actions' },
+              h('a', {
                 className: 'rtn-artifact-icon-btn',
-                href: downloadHref,
-                title: '下载文件',
-                'aria-label': '下载文件',
-              }, h(DownloadIcon))
-              : null,
+                href: artifactDownloadUrl(artifactPreview.path, artifactPreview.scope || artifactScope),
+                title: '下载 HTML 源文件',
+                'aria-label': '下载 HTML 源文件',
+              }, h(DownloadIcon)),
+            ),
+          ),
+          h('div', { className: 'rtn-artifact-frame-wrap' },
+            h('iframe', {
+              className: 'rtn-artifact-frame rtn-artifact-html-frame',
+              title: artifactPreview.name || 'HTML 预览',
+              srcDoc: artifactPreview.html || '',
+              sandbox: 'allow-scripts allow-popups allow-forms allow-modals',
+              referrerPolicy: 'no-referrer',
+            }),
           ),
         )
-        if (artifactPreview.kind === 'text') {
-          previewNode = h('div', { className: 'rtn-artifact-preview' },
-            previewHead,
-            h('pre', { className: 'rtn-artifact-code' }, artifactPreview.text || '（空文件）'),
-            artifactPreview.truncated
-              ? h('p', { className: 'rtn-artifact-hint' }, '内容较长，预览只显示前 512 KiB；完整文件请下载。')
-              : null,
-          )
-        } else if (artifactPreview.kind === 'image') {
-          previewNode = h('div', { className: 'rtn-artifact-preview' },
-            previewHead,
-            h('div', { className: 'rtn-artifact-image-wrap' },
-              h('img', {
-                className: 'rtn-artifact-image',
-                src: artifactPreview.url,
-                alt: artifactPreview.name || '图片预览',
-              }),
+      } else if (previewKind === 'pdf' && artifactPreview) {
+        previewNode = h('div', { className: 'rtn-artifact-preview' },
+          h('div', { className: 'rtn-artifact-preview-head' },
+            h('div', { className: 'rtn-artifact-preview-copy' },
+              h('strong', null, artifactPreview.name || 'PDF'),
+              h('span', null, [artifactPreview.office ? 'Office 文档 · 已转为 PDF 预览' : 'PDF 文档', artifactPreview.size ? formatBytes(artifactPreview.size) : '', artifactPreview.path || ''].filter(Boolean).join(' · ')),
             ),
-          )
-        } else {
-          previewNode = h('div', { className: 'rtn-artifact-preview' },
-            previewHead,
-            h('div', { className: 'rtn-artifact-empty compact' },
-              h('span', { className: 'rtn-artifact-big-glyph' }, h(FileIcon, { className: 'rtn-artifact-big-icon' })),
-              h('strong', null, artifactPreview.kind === 'binary' ? '暂时无法预览这个文件' : '预览失败'),
-              h('p', null, artifactPreview.kind === 'binary'
-                ? `二进制文件${artifactPreview.mime ? `（${artifactPreview.mime}）` : ''}，可以下载后用本地应用打开。`
-                : (artifactPreview.error || '请稍后重试')),
+            h('div', { className: 'rtn-artifact-preview-actions' },
+              h('a', {
+                className: 'rtn-artifact-icon-btn',
+                href: artifactDownloadUrl(artifactPreview.path, artifactPreview.scope || artifactScope),
+                title: '下载原文件',
+                'aria-label': '下载原文件',
+              }, h(DownloadIcon)),
             ),
-          )
-        }
+          ),
+          h('div', { className: 'rtn-artifact-frame-wrap' },
+            h('iframe', {
+              className: 'rtn-artifact-frame rtn-artifact-pdf-frame',
+              title: artifactPreview.name || 'PDF 预览',
+              // `#view=FitH` makes Chrome's built-in viewer fit the page to the
+              // narrow preview column; viewers that ignore the fragment still
+              // load the blob unchanged.
+              src: `${artifactPreview.url}#view=FitH`,
+            }),
+          ),
+          artifactPreview.office
+            ? h('p', { className: 'rtn-artifact-hint' }, 'Office 文档由后端转为 PDF 在预览栏显示；原文件可下载或在资源管理器中打开。')
+            : null,
+        )
+      } else if (previewKind === 'image' && artifactPreview) {
+        previewNode = h('div', { className: 'rtn-artifact-preview' },
+          h('div', { className: 'rtn-artifact-preview-head' },
+            h('div', { className: 'rtn-artifact-preview-copy' },
+              h('strong', null, artifactPreview.name || '图片'),
+              h('span', null, ['图片', artifactPreview.size ? formatBytes(artifactPreview.size) : '', artifactPreview.path || ''].filter(Boolean).join(' · ')),
+            ),
+            h('div', { className: 'rtn-artifact-preview-actions' },
+              h('a', {
+                className: 'rtn-artifact-icon-btn',
+                href: artifactDownloadUrl(artifactPreview.path, artifactPreview.scope || artifactScope),
+                title: '下载图片',
+                'aria-label': '下载图片',
+              }, h(DownloadIcon)),
+            ),
+          ),
+          h('div', { className: 'rtn-artifact-image-wrap' },
+            h('img', {
+              className: 'rtn-artifact-image',
+              src: artifactPreview.url,
+              alt: artifactPreview.name || '图片预览',
+            }),
+          ),
+        )
+      } else if (previewKind === 'text' && artifactPreview) {
+        previewNode = h('div', { className: 'rtn-artifact-preview' },
+          h('div', { className: 'rtn-artifact-preview-head' },
+            h('div', { className: 'rtn-artifact-preview-copy' },
+              h('strong', null, artifactPreview.name || '文本'),
+              h('span', null, ['文本', artifactPreview.size ? formatBytes(artifactPreview.size) : '', artifactPreview.path || ''].filter(Boolean).join(' · ')),
+            ),
+            h('div', { className: 'rtn-artifact-preview-actions' },
+              artifactPreview.path
+                ? h('a', {
+                  className: 'rtn-artifact-icon-btn',
+                  href: artifactDownloadUrl(artifactPreview.path, artifactPreview.scope || artifactScope),
+                  title: '下载文件',
+                  'aria-label': '下载文件',
+                }, h(DownloadIcon))
+                : null,
+            ),
+          ),
+          h('pre', { className: 'rtn-artifact-code' }, artifactPreview.text || '（空文件）'),
+          artifactPreview.truncated
+            ? h('p', { className: 'rtn-artifact-hint' }, '内容较长，预览只显示前 512 KiB；完整文件请下载。')
+            : null,
+        )
+      } else if (previewKind === 'binary' && artifactPreview) {
+        const downloadHref = artifactPreview.path
+          ? artifactDownloadUrl(artifactPreview.path, artifactPreview.scope || artifactScope)
+          : ''
+        previewNode = h('div', { className: 'rtn-artifact-preview' },
+          h('div', { className: 'rtn-artifact-preview-head' },
+            h('div', { className: 'rtn-artifact-preview-copy' },
+              h('strong', null, artifactPreview.name || '文件'),
+              h('span', null, ['二进制文件', artifactPreview.mime || '', artifactPreview.size ? formatBytes(artifactPreview.size) : ''].filter(Boolean).join(' · ')),
+            ),
+          ),
+          h('div', { className: 'rtn-artifact-empty compact' },
+            h('span', { className: 'rtn-artifact-big-glyph' }, h(FileIcon, { className: 'rtn-artifact-big-icon' })),
+            h('strong', null, '暂时无法预览这个文件'),
+            h('p', null, `二进制文件${artifactPreview.mime ? `（${artifactPreview.mime}）` : ''}，可以下载后用本地应用打开。`),
+            h('div', { className: 'rtn-artifact-empty-actions' },
+              downloadHref
+                ? h('a', { className: 'rtn-artifact-text-btn', href: downloadHref, title: '下载文件' },
+                  h(DownloadIcon), h('span', null, '下载'))
+                : null,
+              h('button', { type: 'button', className: 'rtn-artifact-text-btn', onClick: openArtifactTarget },
+                h(OpenFolderIcon), h('span', null, '在资源管理器中打开')),
+            ),
+          ),
+        )
+      } else if (previewKind === 'error' && artifactPreview) {
+        const retryable = artifactPreview.target && artifactPreview.target.path
+        previewNode = h('div', { className: 'rtn-artifact-preview' },
+          h('div', { className: 'rtn-artifact-preview-head' },
+            h('div', { className: 'rtn-artifact-preview-copy' },
+              h('strong', null, artifactPreview.name || '预览失败'),
+              h('span', null, artifactPreview.error || '无法打开这个目标'),
+            ),
+          ),
+          h('div', { className: 'rtn-artifact-empty compact error' },
+            h('span', { className: 'rtn-artifact-big-glyph' }, h(FileIcon, { className: 'rtn-artifact-big-icon' })),
+            h('strong', null, '预览失败'),
+            h('p', null, artifactPreview.error || '请检查路径或稍后重试。'),
+            h('div', { className: 'rtn-artifact-empty-actions' },
+              retryable
+                ? h('button', { type: 'button', className: 'rtn-artifact-text-btn', onClick: refreshArtifacts },
+                  h(RefreshIcon), h('span', null, '重试'))
+                : null,
+              h('button', { type: 'button', className: 'rtn-artifact-text-btn', onClick: openArtifactTarget },
+                h(OpenFolderIcon), h('span', null, '在资源管理器中打开')),
+            ),
+          ),
+        )
       } else {
         previewNode = h('div', { className: 'rtn-artifact-empty' },
           h('span', { className: 'rtn-artifact-big-glyph' },
@@ -6637,9 +8017,9 @@ export function createNativeApp(React, options = {}) {
           h('strong', null, artifactScope === 'session' && !entries.length ? '本会话还没有产物' : '选择一个文件预览'),
           h('p', null, artifactScope === 'session' && !entries.length
             ? (session.rounds && session.rounds.length
-              ? '文件型任务会写入本会话目录；已有项目文件可以切到「工作区」查看。'
+              ? '文件型任务会写入本会话目录；已有项目文件可以切到「工作区」查看，或点上方「对话中的链接」。'
               : '文件型任务会把结果写入本会话目录，完成后会出现在这里。')
-            : '左侧的产物列表会实时刷新；支持代码、文本与图片预览。'),
+            : '支持 HTML、Office（转 PDF）、PDF、图片、文本与网页预览；点击消息里的链接也会在这里打开。'),
         )
       }
       return h(React.Fragment, null,
@@ -6648,47 +8028,22 @@ export function createNativeApp(React, options = {}) {
           onClick: closeArtifacts,
         }),
         h('aside', {
-          className: 'rtn-artifact-drawer',
-          role: 'dialog',
-          'aria-modal': true,
-          'aria-label': '会话产物',
+          className: 'rtn-artifact-sidebar',
+          role: 'complementary',
+          'aria-label': '产物与预览',
           onClick: (event) => event.stopPropagation(),
         },
           h('div', { className: 'rtn-artifact-head' },
             h('div', { className: 'rtn-artifact-head-copy' },
               h('div', { className: 'rtn-artifact-kicker' },
                 h(ArtifactIcon, { className: 'rtn-artifact-kicker-icon' }),
-                h('span', null, 'ARTIFACTS'),
+                h('span', null, 'PREVIEW'),
               ),
-              h('h2', { className: 'rtn-artifact-title' }, '产物'),
-              h('div', { className: 'rtn-artifact-root', title: currentRoot }, currentRoot || '—'),
-            ),
-            h('div', { className: 'rtn-artifact-head-actions' },
-              h('button', {
-                type: 'button',
-                className: 'rtn-artifact-icon-btn',
-                title: '刷新',
-                'aria-label': '刷新文件列表',
-                onClick: () => {
-                  setArtifactRefreshKey((value) => value + 1)
-                  setArtifactPreview(null)
-                },
-              }, h(RefreshIcon)),
-              h('button', {
-                type: 'button',
-                className: 'rtn-artifact-text-btn',
-                title: '在资源管理器中打开',
-                onClick: openArtifactTarget,
-              }, h(OpenFolderIcon), h('span', null, '打开目录')),
-              h('button', {
-                type: 'button',
-                className: 'rtn-artifact-icon-btn close',
-                title: '关闭',
-                'aria-label': '关闭产物面板',
-                onClick: closeArtifacts,
-              }, h(CloseIcon)),
+              h('h2', { className: 'rtn-artifact-title' }, '产物与预览'),
+              h('div', { className: 'rtn-artifact-root', title: currentRoot }, `${rootLabel} · ${currentRoot || '—'}`),
             ),
           ),
+          addressBar,
           h('div', { className: 'rtn-artifact-tabs' },
             h('div', { className: 'rtn-artifact-tab-group', role: 'tablist', 'aria-label': '产物范围' },
               h('button', {
@@ -6713,11 +8068,16 @@ export function createNativeApp(React, options = {}) {
             ),
           ),
           h('div', { className: 'rtn-artifact-body' },
-            h('section', { className: 'rtn-artifact-list-pane', 'aria-label': '文件列表' },
+            h('section', { className: 'rtn-artifact-list-pane', 'aria-label': '文件列表与对话链接' },
+              linksSection,
               h('div', { className: 'rtn-artifact-list-head' },
                 h('div', { className: 'rtn-artifact-crumbs' }, ...crumbs),
                 h('span', { className: 'rtn-artifact-count' },
-                  artifactLoading ? '读取中' : `${entries.length} 项`,
+                  artifactLoading
+                    ? '读取中'
+                    : (tempEntries.length && !artifactTempOpen
+                      ? `${normalEntries.length} 项 + ${tempEntries.length} 临时`
+                      : `${entries.length} 项`),
                 ),
               ),
               h('div', { className: 'rtn-artifact-list' },
@@ -6734,7 +8094,7 @@ export function createNativeApp(React, options = {}) {
                   : artifactLoading && !entries.length
                     ? Array.from({ length: 5 }, (_, index) => h('div', { className: 'rtn-artifact-skeleton', key: `skeleton-${index}` }))
                     : entries.length
-                      ? listNodes
+                      ? [...listNodes, tempToggle, ...(artifactTempOpen ? tempNodes : [])]
                       : h('div', { className: 'rtn-artifact-empty compact' },
                         h('span', { className: 'rtn-artifact-big-glyph' }, h(FolderIcon, { className: 'rtn-artifact-big-icon' })),
                         h('strong', null, artifactScope === 'session' ? '本会话目录是空的' : '工作区里还没有文件'),
@@ -6760,7 +8120,8 @@ export function createNativeApp(React, options = {}) {
       ? sessions.find((item) => item.id === deleteSessionId) || null
       : null
 
-    return h(React.Fragment, null,
+    return h(LinkContext.Provider, { value: linkContextValue },
+      h(React.Fragment, null,
       h('style', { dangerouslySetInnerHTML: { __html: styles + legacyStyles } }),
       h('div', { className: 'rtn-app' },
         h('div', { className: 'rtn-rail' },
@@ -6851,13 +8212,26 @@ export function createNativeApp(React, options = {}) {
           h('div', { className: 'rtn-top' },
             h('span', { className: 'rtn-top-title' }, session?.title || '圆桌ai'),
             h('div', { className: 'rtn-top-actions' },
+              busy
+                ? h('button', {
+                  type: 'button',
+                  className: `rtn-stop-btn${stopping ? ' stopping' : ''}`,
+                  title: stopping ? '正在停止本轮…' : '停止本轮生成',
+                  'aria-label': stopping ? '正在停止本轮' : '停止本轮生成',
+                  'aria-disabled': String(stopping),
+                  onClick: requestStop,
+                },
+                  h(StopIcon, { className: 'rtn-stop-btn-icon' }),
+                  h('span', null, stopping ? '正在停止…' : '停止'),
+                )
+                : null,
               session
                 ? h('button', {
                   type: 'button',
                   className: `rtn-artifact-btn${artifactOpen ? ' active' : ''}`,
                   'aria-expanded': artifactOpen,
                   title: '查看本会话产物与工作区文件',
-                  onClick: openArtifacts,
+                  onClick: () => (artifactOpen ? closeArtifacts() : openArtifacts()),
                 },
                   h(ArtifactIcon, { className: 'rtn-artifact-btn-icon' }),
                   h('span', null, '产物'),
@@ -7079,13 +8453,22 @@ export function createNativeApp(React, options = {}) {
                       )
                       : null,
                     h('span', { className: 'rtn-composer-spacer' }),
-                    h('button', {
-                      type: 'button',
-                      className: `send-btn${sendActive ? ' active' : ''}`,
-                      'aria-label': '发送',
-                      'aria-disabled': String(!sendActive),
-                      onClick: sendQuestion,
-                    }, '↑'),
+                    busy
+                      ? h('button', {
+                        type: 'button',
+                        className: `send-btn stop${stopping ? ' stopping' : ''}`,
+                        title: stopping ? '正在停止本轮…' : '停止本轮生成',
+                        'aria-label': stopping ? '正在停止本轮' : '停止本轮生成',
+                        'aria-disabled': String(stopping),
+                        onClick: requestStop,
+                      }, h(StopIcon, { className: 'send-stop-icon' }))
+                      : h('button', {
+                        type: 'button',
+                        className: `send-btn${sendActive ? ' active' : ''}`,
+                        'aria-label': '发送',
+                        'aria-disabled': String(!sendActive),
+                        onClick: sendQuestion,
+                      }, '↑'),
                   ),
                   slashVisible
                     ? h('div', { className: 'rtn-slash-menu', role: 'listbox', 'aria-label': 'Skill 指令' },
@@ -7184,6 +8567,10 @@ export function createNativeApp(React, options = {}) {
                       onClick: toggleTrace,
                     }, '轨迹')
                     : null,
+                  busy
+                    ? h('span', { className: `status-item rtn-status-busy${stopping ? ' stopping' : ''}` },
+                      stopping ? '正在停止…' : '生成中…')
+                    : null,
                   h('div', { className: 'status-items' },
                     h('span', { className: 'status-item' }, `${sessionRounds.length} 轮 · ${totals.requests} 步`),
                     h('span', { className: 'status-item' }, speed > 0 ? `${speed.toFixed(0)} tok/s` : '— tok/s'),
@@ -7221,7 +8608,7 @@ export function createNativeApp(React, options = {}) {
         ),
         usageOverlay,
         approxTipNode,
-        artifactDrawerNode,
+        artifactSidebarNode,
         traceOpen && hasTrace
           ? h(LegacyTracePanel, {
             key: 'trace-panel',
@@ -7313,7 +8700,8 @@ export function createNativeApp(React, options = {}) {
           })
           : null,
       ),
-    )
+    ),
+  )
   }
 
   return NativeApp

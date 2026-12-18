@@ -10,6 +10,7 @@
 //   POST /api/extract             {name, data}            → text of an uploaded file
 //   POST /api/ask                 {rounds?, question?, images?, targets?, mode?}
 //   POST /api/ask/stream          同 /api/ask，但用 SSE 边生成边推
+//   POST /api/runs/abort          {runId} → 用户停止进行中的一次流式生成
 //   POST /api/title               {targetId?, question, answer?} → 模型生成的会话标题
 
 import { createServer } from 'node:http'
@@ -100,7 +101,13 @@ export function createApp(options = {}) {
   const store = createConfigStore(join(dataDir, 'config.json'))
   const fetchImpl = options.fetchImpl || globalThis.fetch
   const timeoutMs = options.timeoutMs
+  // Test seams: production always uses the bundled project/debate engines.
+  const runProjectStreamImpl = typeof options.runProjectStream === 'function' ? options.runProjectStream : runProjectStream
+  const runDebateStreamImpl = typeof options.runDebateStream === 'function' ? options.runDebateStream : runDebateStream
   const runsDir = join(dataDir, 'runs')
+  // Project/debate streams that are currently generating, keyed by runId. The
+  // controller is aborted by POST /api/runs/abort or when the client goes away.
+  const activeRuns = new Map()
 
   function newRunId() {
     return `run_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
@@ -280,6 +287,35 @@ export function createApp(options = {}) {
       }
     }
 
+    if (pathname === '/api/runs/abort') {
+      if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' })
+      let body
+      try {
+        body = await readJson(req)
+      } catch (error) {
+        const message = String((error && error.message) || error)
+        const statusCode = message === '请求体过大'
+          ? 413
+          : error instanceof SyntaxError || message === '请求体必须是对象' ? 400 : 500
+        return sendJson(res, statusCode, {
+          ok: false,
+          error: error instanceof SyntaxError ? '请求体不是合法的 JSON' : message,
+        })
+      }
+      const runId = typeof body.runId === 'string' ? body.runId.trim() : ''
+      if (!runId) return sendJson(res, 400, { ok: false, error: '缺少 runId' })
+      const controller = activeRuns.get(runId)
+      if (!controller) return sendJson(res, 404, { ok: false, error: '找不到正在运行的任务（可能已结束）', runId })
+      if (!controller.signal.aborted) {
+        try {
+          controller.abort()
+        } catch {
+          /* already aborted */
+        }
+      }
+      return sendJson(res, 200, { ok: true, stopped: true, runId })
+    }
+
     if (pathname === '/api/ask/stream') {
       if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' })
       const body = await readJson(req)
@@ -292,118 +328,72 @@ export function createApp(options = {}) {
       })
       res.write(': open\n\n')
 
+      // One AbortController per stream. POST /api/runs/abort aborts it by runId;
+      // request/response close events abort it when the client goes away so
+      // upstream model calls and the project/debate engines stop promptly.
+      const runController = new AbortController()
+      const requestSignal = runController.signal
+      let runId = ''
+      let registered = false
       let closed = false
-      res.on('close', () => { closed = true })
+      let finished = false
+      let runStopped = false
+      let latestRun = null
+
+      const onClientGone = () => {
+        closed = true
+        if (!finished && !requestSignal.aborted) {
+          try {
+            runController.abort()
+          } catch {
+            /* already aborted */
+          }
+        }
+      }
+      const onResClose = () => {
+        if (!res.writableEnded) onClientGone()
+        else closed = true
+      }
+      req.once('aborted', onClientGone)
+      res.once('close', onResClose)
+
       const emit = (event) => {
+        if (event && event.stopped === true) runStopped = true
         if (closed) return
         try {
           res.write(`data: ${JSON.stringify(event)}\n\n`)
         } catch {
           closed = true
+          if (!requestSignal.aborted) {
+            try {
+              runController.abort()
+            } catch {
+              /* already aborted */
+            }
+          }
         }
       }
 
-      const harness = prepareHarness(body.harnessBridge, fetchImpl)
-      const projectRequest = {
-        rounds: body.rounds,
-        question: body.question,
-        images: body.images,
-        messages: body.messages,
-        targets: body.targets,
-        roster: store.read(),
-        cards: body.cards,
-        leadId: body.leadId,
-        summary: body.summary,
-        memories: body.memories,
-        workspace: typeof body.workspace === 'string' ? body.workspace : '',
-        clarifyAnswers: body.clarifyAnswers && typeof body.clarifyAnswers === 'object' ? body.clarifyAnswers : null,
-        timeoutMs,
-        fetchImpl,
-        emit,
-        harness,
-      }
-      if (body.architecture === 'project') {
-        let resumeDoc = null
-        if (body.resumeRunId) {
-          resumeDoc = readRun(body.resumeRunId)
-          if (!resumeDoc) {
-            emit({ type: 'failed', error: '找不到这次运行的检查点（可能已被清理）' })
-            emit({
-              type: 'project-direct',
-              leadId: projectRequest.leadId,
-              text: '',
-              ok: false,
-              error: '找不到这次运行的检查点',
-              usage: null,
-            })
-          }
-        }
-        if (!body.resumeRunId || resumeDoc) {
-          const runId = resumeDoc ? resumeDoc.runId : newRunId()
-          const baseRun = {
-            runId,
-            createdAt: resumeDoc ? resumeDoc.createdAt : Date.now(),
-            updatedAt: Date.now(),
-            status: 'running',
-            architecture: 'project',
-            question: resumeDoc ? (resumeDoc.question || body.question || '') : (body.question || ''),
-            leadId: body.leadId || (resumeDoc && resumeDoc.leadId) || '',
-            tasks: resumeDoc ? resumeDoc.tasks || [] : [],
-            results: resumeDoc ? resumeDoc.results || {} : {},
-            phase: resumeDoc ? resumeDoc.phase || 'planning' : 'planning',
-            final: resumeDoc ? resumeDoc.final || null : null,
-            planUsage: resumeDoc ? resumeDoc.planUsage || null : null,
-            verifyUsage: resumeDoc ? resumeDoc.verifyUsage || [] : [],
-            verifyRounds: resumeDoc ? resumeDoc.verifyRounds || 0 : 0,
-            reworks: resumeDoc ? resumeDoc.reworks || 0 : 0,
-            gate: resumeDoc ? resumeDoc.gate || null : null,
-            workspace: (typeof projectRequest.workspace === 'string' && projectRequest.workspace)
-              || (resumeDoc && typeof resumeDoc.workspace === 'string' ? resumeDoc.workspace : ''),
-          }
-          writeRun(baseRun)
-          let latestRun = baseRun
-          emit({ type: 'run-start', runId, resumed: Boolean(resumeDoc) })
+      const registerRun = (id) => {
+        // A resumed runId normally has no live entry (the awaiting-user stream
+        // already ended). If a double submit races, stop the older stream rather
+        // than orphaning its controller outside activeRuns.
+        const previous = activeRuns.get(id)
+        if (previous && previous !== runController && !previous.signal.aborted) {
           try {
-            const outcome = await runProjectStream({
-              ...projectRequest,
-              question: baseRun.question,
-              resume: resumeDoc,
-              onCheckpoint: (snapshot) => {
-                latestRun = {
-                  ...latestRun,
-                  ...snapshot,
-                  status: snapshot.phase === 'awaiting-user' ? 'awaiting-user' : 'running',
-                  updatedAt: Date.now(),
-                }
-                writeRun(latestRun)
-              },
-            })
-            const awaiting = Boolean(outcome && outcome.awaitingUser)
-            latestRun = {
-              ...latestRun,
-              status: awaiting ? 'awaiting-user' : 'done',
-              phase: awaiting ? 'awaiting-user' : 'done',
-              gate: awaiting ? latestRun.gate : null,
-              updatedAt: Date.now(),
-            }
-            writeRun(latestRun)
-          } catch (error) {
-            // 任何意外都不能让这一轮“没有答案”：补一个明确的失败结局。
-            const message = String((error && error.message) || error)
-            emit({ type: 'failed', error: message })
-            emit({
-              type: 'project-direct',
-              leadId: projectRequest.leadId,
-              text: '',
-              ok: false,
-              error: message,
-              usage: null,
-            })
-            writeRun({ ...latestRun, status: 'failed', error: message, updatedAt: Date.now() })
+            previous.abort()
+          } catch {
+            /* already aborted */
           }
         }
-      } else {
-        await runDebateStream({
+        runId = id
+        activeRuns.set(id, runController)
+        registered = true
+      }
+
+      try {
+        const harness = prepareHarness(body.harnessBridge, fetchImpl)
+        const projectRequest = {
           rounds: body.rounds,
           question: body.question,
           images: body.images,
@@ -411,17 +401,149 @@ export function createApp(options = {}) {
           targets: body.targets,
           roster: store.read(),
           cards: body.cards,
-          autoSkills: pickSkills(body.question),
+          leadId: body.leadId,
           summary: body.summary,
           memories: body.memories,
-          mode: 'sequential',
-          answerStyle: 'concise',
-          hostId: typeof body.hostId === 'string' ? body.hostId : '',
+          workspace: typeof body.workspace === 'string' ? body.workspace : '',
+          clarifyAnswers: body.clarifyAnswers && typeof body.clarifyAnswers === 'object' ? body.clarifyAnswers : null,
           timeoutMs,
           fetchImpl,
           emit,
           harness,
-        })
+          signal: requestSignal,
+        }
+        if (body.architecture === 'project') {
+          let resumeDoc = null
+          if (body.resumeRunId) {
+            resumeDoc = readRun(body.resumeRunId)
+            if (!resumeDoc) {
+              emit({ type: 'failed', error: '找不到这次运行的检查点（可能已被清理）' })
+              emit({
+                type: 'project-direct',
+                leadId: projectRequest.leadId,
+                text: '',
+                ok: false,
+                error: '找不到这次运行的检查点',
+                usage: null,
+              })
+            }
+          }
+          if (!body.resumeRunId || resumeDoc) {
+            const currentRunId = resumeDoc ? resumeDoc.runId : newRunId()
+            const baseRun = {
+              runId: currentRunId,
+              createdAt: resumeDoc ? resumeDoc.createdAt : Date.now(),
+              updatedAt: Date.now(),
+              status: 'running',
+              architecture: 'project',
+              question: resumeDoc ? (resumeDoc.question || body.question || '') : (body.question || ''),
+              leadId: body.leadId || (resumeDoc && resumeDoc.leadId) || '',
+              tasks: resumeDoc ? resumeDoc.tasks || [] : [],
+              results: resumeDoc ? resumeDoc.results || {} : {},
+              phase: resumeDoc ? resumeDoc.phase || 'planning' : 'planning',
+              final: resumeDoc ? resumeDoc.final || null : null,
+              planUsage: resumeDoc ? resumeDoc.planUsage || null : null,
+              verifyUsage: resumeDoc ? resumeDoc.verifyUsage || [] : [],
+              verifyRounds: resumeDoc ? resumeDoc.verifyRounds || 0 : 0,
+              reworks: resumeDoc ? resumeDoc.reworks || 0 : 0,
+              gate: resumeDoc ? resumeDoc.gate || null : null,
+              workspace: (typeof projectRequest.workspace === 'string' && projectRequest.workspace)
+                || (resumeDoc && typeof resumeDoc.workspace === 'string' ? resumeDoc.workspace : ''),
+            }
+            writeRun(baseRun)
+            latestRun = baseRun
+            // Register before announcing run-start: a client may POST
+            // /api/runs/abort the moment it receives the id.
+            registerRun(currentRunId)
+            emit({ type: 'run-start', runId: currentRunId, resumed: Boolean(resumeDoc) })
+            try {
+              const outcome = await runProjectStreamImpl({
+                ...projectRequest,
+                question: baseRun.question,
+                resume: resumeDoc,
+                signal: requestSignal,
+                onCheckpoint: (snapshot) => {
+                  latestRun = {
+                    ...latestRun,
+                    ...snapshot,
+                    status: snapshot.phase === 'awaiting-user' ? 'awaiting-user' : 'running',
+                    updatedAt: Date.now(),
+                  }
+                  writeRun(latestRun)
+                },
+              })
+              const awaiting = Boolean(outcome && outcome.awaitingUser)
+              const stopped = !awaiting && (runStopped || requestSignal.aborted)
+              latestRun = {
+                ...latestRun,
+                status: stopped ? 'stopped' : awaiting ? 'awaiting-user' : 'done',
+                phase: stopped ? 'done' : awaiting ? 'awaiting-user' : 'done',
+                gate: awaiting ? latestRun.gate : null,
+                ...(stopped ? { stopped: true } : {}),
+                updatedAt: Date.now(),
+              }
+              writeRun(latestRun)
+            } catch (error) {
+              if (runStopped || requestSignal.aborted) {
+                // A stop that raced with an error is still a user stop, not a
+                // failure: record it as stopped and synthesize no failure events.
+                latestRun = { ...latestRun, status: 'stopped', phase: 'done', stopped: true, updatedAt: Date.now() }
+                writeRun(latestRun)
+              } else {
+                // 任何意外都不能让这一轮“没有答案”：补一个明确的失败结局。
+                const message = String((error && error.message) || error)
+                emit({ type: 'failed', error: message })
+                emit({
+                  type: 'project-direct',
+                  leadId: projectRequest.leadId,
+                  text: '',
+                  ok: false,
+                  error: message,
+                  usage: null,
+                })
+                writeRun({ ...latestRun, status: 'failed', error: message, updatedAt: Date.now() })
+              }
+            }
+          }
+        } else {
+          // peer/debate has no checkpoint runId of its own: mint one and tell the
+          // client up front so the stop button can abort this stream.
+          const currentRunId = newRunId()
+          registerRun(currentRunId)
+          emit({ type: 'run-start', runId: currentRunId })
+          try {
+            await runDebateStreamImpl({
+              rounds: body.rounds,
+              question: body.question,
+              images: body.images,
+              messages: body.messages,
+              targets: body.targets,
+              roster: store.read(),
+              cards: body.cards,
+              autoSkills: pickSkills(body.question),
+              summary: body.summary,
+              memories: body.memories,
+              mode: 'sequential',
+              answerStyle: 'concise',
+              hostId: typeof body.hostId === 'string' ? body.hostId : '',
+              timeoutMs,
+              fetchImpl,
+              emit,
+              harness,
+              signal: requestSignal,
+            })
+          } catch (error) {
+            // Never write JSON into an SSE stream that already sent its headers.
+            if (!runStopped && !requestSignal.aborted) {
+              emit({ type: 'failed', error: String((error && error.message) || error) })
+            }
+          }
+        }
+      } finally {
+        finished = true
+        if (registered && activeRuns.get(runId) === runController) activeRuns.delete(runId)
+        req.removeListener('aborted', onClientGone)
+        res.removeListener('close', onResClose)
       }
       if (!closed) res.end()
       return

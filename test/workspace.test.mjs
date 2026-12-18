@@ -20,6 +20,7 @@ import {
   listDirectory,
   normalizeRelativePath,
   openInExplorer,
+  readWorkspacePreview,
   readWorkspaceFile,
   resolveBaseRoot,
   resolveScopeRoots,
@@ -36,6 +37,12 @@ const SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect 
 const BINARY_BLOB = Buffer.from([0x00, 0x01, 0x02, 0xff, 0xfe, 0x00, 0x41])
 const README = '# 产物说明\n\n第一版。\n'
 const REPORT = '# 会话报告\n'
+const CHART_HTML = '<!doctype html>\n<html><head><meta charset="utf-8"><title>图表预览</title></head><body><div id="chart"></div><script src="https://cdn.example/chart.js"></script><script>document.getElementById("chart").textContent = "ok"</script></body></html>\n'
+const PAGE_HTM = '<!doctype html>\n<title>page</title>\n<p>htm preview</p>\n'
+const PDF_BYTES = Buffer.from('%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n')
+const OFFICE_EXTENSIONS = ['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'odt', 'ods', 'odp']
+const OFFICE_FIXTURE = (ext) => Buffer.from(`fake-office-${ext}`)
+const EXPECTED_HTML_CSP = "sandbox allow-scripts allow-popups allow-forms allow-modals; default-src 'none'; script-src 'unsafe-inline' https:; style-src 'unsafe-inline' https:; img-src data: blob: https:; font-src data: https:; connect-src https:; media-src data: blob: https:"
 
 let base
 let baseReal
@@ -115,6 +122,24 @@ before(async () => {
   await symlink(outside, join(alphaRoot, 'escape-dir'), 'junction')
   await symlink(join(outside, 'secret.txt'), join(alphaRoot, 'escape-file.txt'), 'file')
   await symlink(join(alphaRoot, 'docs', 'report.md'), join(alphaRoot, 'alias.md'), 'file')
+
+  // Preview fixtures: HTML, PDF, every Office extension, and files just over a
+  // tight test limit.
+  const previewRoot = join(baseReal, WORKSPACE_DIR_NAME, 's_preview')
+  await mkdir(previewRoot, { recursive: true })
+  await writeText(previewRoot, 'report.html', CHART_HTML)
+  await writeBytes(previewRoot, 'deck.pptx', OFFICE_FIXTURE('pptx'))
+  await symlink(outside, join(previewRoot, 'escape-dir'), 'junction')
+  await symlink(join(outside, 'secret.txt'), join(previewRoot, 'escape-file.txt'), 'file')
+  await writeText(base, 'reports/chart.html', CHART_HTML)
+  await writeText(base, 'reports/page.htm', PAGE_HTM)
+  await writeBytes(base, 'reports/doc.pdf', PDF_BYTES)
+  for (const ext of OFFICE_EXTENSIONS) {
+    await writeBytes(base, `reports/sample.${ext}`, OFFICE_FIXTURE(ext))
+  }
+  await writeText(base, 'reports/limit.html', 'x'.repeat(120))
+  await writeBytes(base, 'reports/limit.pdf', Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.alloc(120, 0x20)]))
+  await writeBytes(base, 'reports/limit.docx', Buffer.alloc(120, 0x41))
 })
 
 after(async () => {
@@ -159,7 +184,7 @@ async function testReadJsonRequest(req) {
   }
 }
 
-function makeHost({ base: hostBase = baseReal, limits, openTarget, getBase } = {}) {
+function makeHost({ base: hostBase = baseReal, limits, openTarget, getBase, convertOffice } = {}) {
   const opens = []
   const host = createWorkspaceHost({
     getBase: getBase || (async () => hostBase),
@@ -174,6 +199,7 @@ function makeHost({ base: hostBase = baseReal, limits, openTarget, getBase } = {
       opens.push({ target, opts })
     }),
     ...(limits ? { limits } : {}),
+    ...(convertOffice ? { convertOffice } : {}),
   })
   return { host, opens }
 }
@@ -196,13 +222,23 @@ function fileUrl(params = {}) {
   return `/roundtable-ai/workspace/file${query ? `?${query}` : ''}`
 }
 
+function previewUrl(params = {}) {
+  const search = new URLSearchParams()
+  for (const key of ['sessionId', 'scope', 'path']) {
+    if (params[key] !== undefined) search.set(key, String(params[key]))
+  }
+  const query = search.toString()
+  return `/roundtable-ai/workspace/preview${query ? `?${query}` : ''}`
+}
+
 async function callRoute(host, method, url, body) {
   const chunks = body === undefined ? [] : [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))]
   const req = Readable.from(chunks)
   req.method = method
   req.url = url
   const res = makeRes()
-  if (url.startsWith('/roundtable-ai/workspace/file')) await host.handleFile(req, res)
+  if (url.startsWith('/roundtable-ai/workspace/preview')) await host.handlePreview(req, res)
+  else if (url.startsWith('/roundtable-ai/workspace/file')) await host.handleFile(req, res)
   else if (url.startsWith('/roundtable-ai/workspace/open')) await host.handleOpen(req, res)
   else await host.handleList(req, res)
   return res
@@ -870,6 +906,242 @@ describe('workspace file handler', () => {
   })
 })
 
+/* ----------------------------------------------------------- preview route */
+
+describe('workspace preview handler', () => {
+  it('serves HTML inline with the strict sandboxing CSP and exact bytes', async () => {
+    const { host } = makeHost()
+    for (const [relative, expected] of [['reports/chart.html', CHART_HTML], ['reports/page.htm', PAGE_HTM]]) {
+      const res = await callRoute(host, 'GET', previewUrl({ scope: 'root', path: relative }))
+      assert.equal(res.statusCode, 200, relative)
+      assert.equal(res.headers['content-type'], 'text/html; charset=utf-8', relative)
+      assert.equal(res.headers['x-content-type-options'], 'nosniff', relative)
+      assert.equal(res.headers['cache-control'], 'no-store', relative)
+      assert.match(res.headers['content-disposition'], /^inline; /, relative)
+      assert.equal(res.headers['content-security-policy'], EXPECTED_HTML_CSP, relative)
+      for (const directive of [
+        'sandbox allow-scripts allow-popups allow-forms allow-modals',
+        "default-src 'none'",
+        "script-src 'unsafe-inline' https:",
+        "style-src 'unsafe-inline' https:",
+        'img-src data: blob: https:',
+        'font-src data: https:',
+        'connect-src https:',
+        'media-src data: blob: https:',
+      ]) {
+        assert.ok(res.headers['content-security-policy'].includes(directive), `${relative} CSP includes ${directive}`)
+      }
+      assert.equal(res.headers['content-length'], Buffer.byteLength(expected), relative)
+      assert.equal(res.body.toString('utf8'), expected, relative)
+    }
+
+    // Session scope uses the same route and CSP.
+    const sessionHtml = await callRoute(host, 'GET', previewUrl({ sessionId: 's_preview', path: 'report.html' }))
+    assert.equal(sessionHtml.statusCode, 200)
+    assert.equal(sessionHtml.headers['content-security-policy'], EXPECTED_HTML_CSP)
+    assert.equal(sessionHtml.body.toString('utf8'), CHART_HTML)
+  })
+
+  it('serves PDF bytes inline without a CSP sandbox that would break the PDF viewer', async () => {
+    const { host } = makeHost()
+    const res = await callRoute(host, 'GET', previewUrl({ scope: 'root', path: 'reports/doc.pdf' }))
+    assert.equal(res.statusCode, 200)
+    assert.equal(res.headers['content-type'], 'application/pdf')
+    assert.equal(res.headers['content-length'], PDF_BYTES.length)
+    assert.equal(res.headers['x-content-type-options'], 'nosniff')
+    assert.equal(res.headers['cache-control'], 'no-store')
+    assert.match(res.headers['content-disposition'], /^inline; /)
+    assert.equal(res.headers['content-security-policy'], undefined)
+    assert.ok(res.body.equals(PDF_BYTES))
+  })
+
+  it('serves raster images raw and keeps the CSP sandbox on inline SVG', async () => {
+    const { host } = makeHost()
+    const png = await callRoute(host, 'GET', previewUrl({ scope: 'root', path: 'media/img.png' }))
+    assert.equal(png.statusCode, 200)
+    assert.equal(png.headers['content-type'], 'image/png')
+    assert.equal(png.headers['content-length'], PNG.length)
+    assert.match(png.headers['content-disposition'], /^inline; /)
+    assert.ok(png.body.equals(PNG))
+
+    const jpg = await callRoute(host, 'GET', previewUrl({ scope: 'root', path: 'media/img.jpg' }))
+    assert.equal(jpg.statusCode, 200)
+    assert.equal(jpg.headers['content-type'], 'image/jpeg')
+    assert.ok(jpg.body.equals(JPG))
+
+    const svg = await callRoute(host, 'GET', previewUrl({ scope: 'root', path: 'media/img.svg' }))
+    assert.equal(svg.statusCode, 200)
+    assert.equal(svg.headers['content-type'], 'image/svg+xml')
+    assert.match(svg.headers['content-security-policy'], /sandbox/)
+    assert.equal(svg.body.toString('utf8'), SVG)
+  })
+
+  it('converts every Office extension through the injected converter and returns PDF', async () => {
+    const calls = []
+    const reads = []
+    const fakePdf = Uint8Array.from(Buffer.from('%PDF-1.7\nfake office conversion\n'))
+    const convertOffice = async (input) => {
+      calls.push(input)
+      const read = await input.source.read(AbortSignal.timeout(5_000), 1024 * 1024)
+      reads.push({ extension: input.extension, bytes: read.bytes, version: read.version })
+      return fakePdf
+    }
+    const { host } = makeHost({ convertOffice })
+
+    for (const ext of OFFICE_EXTENSIONS) {
+      const relative = `reports/sample.${ext}`
+      const res = await callRoute(host, 'GET', previewUrl({ scope: 'root', path: relative }))
+      assert.equal(res.statusCode, 200, ext)
+      assert.equal(res.headers['content-type'], 'application/pdf', ext)
+      assert.equal(res.headers['x-content-type-options'], 'nosniff', ext)
+      assert.equal(res.headers['cache-control'], 'no-store', ext)
+      assert.match(res.headers['content-disposition'], /^inline; filename="sample\.pdf"/, ext)
+      assert.equal(res.headers['content-length'], fakePdf.length, ext)
+      assert.ok(res.body.equals(Buffer.from(fakePdf)), ext)
+
+      const call = calls.at(-1)
+      assert.equal(call.extension, ext, ext)
+      assert.equal(call.name, `sample.${ext}`, ext)
+      assert.equal(call.path, relative, ext)
+      assert.equal(call.source.bytes, OFFICE_FIXTURE(ext).length, ext)
+      assert.equal(typeof call.source.version, 'string', ext)
+      assert.equal(typeof call.source.key, 'string', ext)
+      assert.match(call.source.key, /roundtable-workspace/, ext)
+      const read = reads.at(-1)
+      assert.equal(read.extension, ext)
+      assert.equal(read.version, call.source.version, ext)
+      assert.ok(Buffer.from(read.bytes).equals(OFFICE_FIXTURE(ext)), ext)
+    }
+    assert.equal(calls.length, OFFICE_EXTENSIONS.length)
+
+    // The deferred source read is bounded by maxBytes.
+    const docxCall = calls.find((call) => call.extension === 'docx')
+    await assertRejectsStatus(docxCall.source.read(AbortSignal.timeout(5_000), 4), 413, /文件过大/)
+
+    // Session-scoped Office previews are supported too.
+    const sessionCall = await callRoute(host, 'GET', previewUrl({ sessionId: 's_preview', path: 'deck.pptx' }))
+    assert.equal(sessionCall.statusCode, 200)
+    assert.equal(calls.at(-1).extension, 'pptx')
+    assert.equal(calls.at(-1).name, 'deck.pptx')
+    assert.match(sessionCall.headers['content-disposition'], /^inline; filename="deck\.pdf"/)
+  })
+
+  it('maps converter failures to 502, passes through an unavailable engine 503, and rejects empty output', async () => {
+    const failing = makeHost({ convertOffice: async () => { throw new Error('libreoffice exploded') } })
+    const failed = await callRoute(failing.host, 'GET', previewUrl({ scope: 'root', path: 'reports/sample.docx' }))
+    assert.equal(failed.statusCode, 502)
+    assert.match(failed.headers['content-type'], /application\/json/)
+    assert.equal(readJson(failed).ok, false)
+    assert.match(readJson(failed).error, /Office 预览转换失败：libreoffice exploded/)
+
+    const empty = makeHost({ convertOffice: async () => new Uint8Array(0) })
+    const emptyRes = await callRoute(empty.host, 'GET', previewUrl({ scope: 'root', path: 'reports/sample.docx' }))
+    assert.equal(emptyRes.statusCode, 502)
+    assert.match(readJson(emptyRes).error, /Office 预览转换失败/)
+
+    const unavailable = makeHost({
+      convertOffice: async () => {
+        throw Object.assign(new Error('当前 DSH 缺少 Office 预览引擎'), { status: 503, available: false })
+      },
+    })
+    const serviceRes = await callRoute(unavailable.host, 'GET', previewUrl({ scope: 'root', path: 'reports/sample.docx' }))
+    assert.equal(serviceRes.statusCode, 503)
+    assert.equal(readJson(serviceRes).ok, false)
+    assert.equal(readJson(serviceRes).available, false)
+    assert.match(readJson(serviceRes).error, /缺少 Office 预览引擎/)
+  })
+
+  it('returns 503 with available:false when no Office converter is configured', async () => {
+    const { host } = makeHost()
+    for (const ext of ['docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp']) {
+      const res = await callRoute(host, 'GET', previewUrl({ scope: 'root', path: `reports/sample.${ext}` }))
+      assert.equal(res.statusCode, 503, ext)
+      assert.match(res.headers['content-type'], /application\/json/, ext)
+      const data = readJson(res)
+      assert.equal(data.ok, false, ext)
+      assert.equal(data.available, false, ext)
+      assert.match(data.error, /当前 DSH 缺少 Office 预览引擎/, ext)
+    }
+  })
+
+  it('rejects unsupported types, traversal, escaping symlinks, missing files and invalid requests', async () => {
+    const calls = []
+    const { host } = makeHost({ convertOffice: async (input) => { calls.push(input); return Buffer.from('%PDF-1.4\n') } })
+    const cases = [
+      [previewUrl({ scope: 'root', path: 'notes.txt' }), 415, /不支持预览/],
+      [previewUrl({ scope: 'root', path: 'blob.bin' }), 415, /不支持预览/],
+      [previewUrl({ sessionId: 's_alpha', path: '../outside/secret.txt' }), 400, /\.\./],
+      [previewUrl({ sessionId: 's_alpha', path: '/etc/passwd' }), 400, /绝对路径/],
+      [previewUrl({ scope: 'root', path: 'C:\\Windows\\win.ini' }), 400, /盘符/],
+      [previewUrl({ sessionId: 's_alpha', path: 'escape-file.txt' }), 403, /工作区外/],
+      [previewUrl({ sessionId: 's_alpha', path: 'escape-dir/secret.txt' }), 403, /工作区外/],
+      [previewUrl({ sessionId: 's_preview', path: 'escape-file.txt' }), 403, /工作区外/],
+      [previewUrl({ sessionId: 's_preview', path: 'escape-dir/secret.txt' }), 403, /工作区外/],
+      [previewUrl({ scope: 'root', path: 'escape-file.txt' }), 403, /工作区外/],
+      [previewUrl({ sessionId: 's_alpha', path: 'nope.html' }), 404, /文件不存在/],
+      [previewUrl({ sessionId: 's_alpha', path: '' }), 400, /缺少/],
+      [previewUrl({ sessionId: 's_ghost', path: 'readme.md' }), 404, /会话工作区不存在/],
+      [previewUrl({ sessionId: '../evil', path: 'readme.md' }), 400, /sessionId/],
+      [previewUrl({ sessionId: 's_alpha', scope: 'all', path: 'readme.md' }), 400, /scope/],
+      [previewUrl({ scope: 'root', path: 'docs' }), 400, /目录/],
+      [previewUrl({ scope: 'root', path: 'escape-dir/secret.txt' }), 403, /工作区外/],
+    ]
+    for (const [url, status, pattern] of cases) {
+      const res = await callRoute(host, 'GET', url)
+      assert.equal(res.statusCode, status, url)
+      const data = readJson(res)
+      assert.equal(data.ok, false, url)
+      assert.match(data.error, pattern, url)
+    }
+    assert.equal(calls.length, 0, 'the converter never runs for rejected paths')
+    // Previewing never creates the session directory.
+    await assert.rejects(stat(join(baseReal, WORKSPACE_DIR_NAME, 's_ghost')), { code: 'ENOENT' })
+
+    const post = await callRoute(host, 'POST', previewUrl({ scope: 'root', path: 'reports/chart.html' }), {})
+    assert.equal(post.statusCode, 405)
+    assert.equal(readJson(post).error, 'method not allowed')
+  })
+
+  it('enforces HTML/PDF/Office/image preview size limits with 413', async () => {
+    const calls = []
+    const { host } = makeHost({
+      limits: { ...DEFAULT_LIMITS, previewBytes: 50, officeBytes: 50, imageBytes: 10 },
+      convertOffice: async (input) => { calls.push(input); return Buffer.from('%PDF-1.4\n') },
+    })
+    for (const [relative, pattern] of [
+      ['reports/limit.html', /HTML 文件过大/],
+      ['reports/limit.pdf', /PDF 文件过大/],
+      ['reports/limit.docx', /Office 文件过大/],
+      ['media/img.png', /图片过大/],
+    ]) {
+      const res = await callRoute(host, 'GET', previewUrl({ scope: 'root', path: relative }))
+      assert.equal(res.statusCode, 413, relative)
+      assert.equal(readJson(res).ok, false, relative)
+      assert.match(readJson(res).error, pattern, relative)
+    }
+    assert.equal(calls.length, 0, 'oversized Office files are rejected before conversion')
+  })
+
+  it('readWorkspacePreview classifies previewable files before reading them', async () => {
+    const html = await readWorkspacePreview(baseReal, 'reports/chart.html')
+    assert.equal(html.kind, 'html')
+    assert.equal(html.mime, 'text/html')
+    assert.equal(html.body.toString('utf8'), CHART_HTML)
+    const pdf = await readWorkspacePreview(baseReal, 'reports/doc.pdf')
+    assert.equal(pdf.kind, 'pdf')
+    assert.equal(pdf.mime, 'application/pdf')
+    const image = await readWorkspacePreview(baseReal, 'media/img.png')
+    assert.equal(image.kind, 'image')
+    assert.equal(image.mime, 'image/png')
+    const office = await readWorkspacePreview(baseReal, 'reports/sample.docx')
+    assert.equal(office.kind, 'office')
+    assert.equal(office.extension, 'docx')
+    assert.equal(typeof office.source.read, 'function')
+    await assertRejectsStatus(readWorkspacePreview(baseReal, 'notes.txt'), 415, /不支持预览/)
+    await assertRejectsStatus(readWorkspacePreview(baseReal, 'reports/sample.xyz'), 404, /文件不存在/)
+  })
+})
+
 /* -------------------------------------------------------------- open route */
 
 describe('workspace open handler', () => {
@@ -1079,6 +1351,8 @@ describe('index.js route registration', () => {
     const disposers = []
     const routes = new Map()
     const tools = new Map()
+    const officeKitCalls = []
+    let officeKit
     let injectCalls = 0
     const web = {
       webServer: {
@@ -1108,6 +1382,7 @@ describe('index.js route registration', () => {
         if (name === 'workingDirectory') {
           return { defaultDirectory: base, get: () => base }
         }
+        if (name === 'officeKit') return officeKit
         return undefined
       },
       tools: {
@@ -1128,6 +1403,7 @@ describe('index.js route registration', () => {
       for (const path of [
         '/roundtable-ai/workspace',
         '/roundtable-ai/workspace/file',
+        '/roundtable-ai/workspace/preview',
         '/roundtable-ai/workspace/open',
       ]) {
         const route = routes.get(path)
@@ -1204,6 +1480,60 @@ describe('index.js route registration', () => {
       const openGetRes = makeRes()
       await openRoute.handler(openGet, openGetRes)
       assert.equal(openGetRes.statusCode, 405)
+
+      // Preview: HTML keeps its sandboxing CSP through the real index.js route.
+      const previewRoute = routes.get('/roundtable-ai/workspace/preview')
+      const htmlReq = { method: 'GET', url: previewUrl({ scope: 'root', path: 'reports/chart.html' }) }
+      const htmlRes = makeRes()
+      await previewRoute.handler(htmlReq, htmlRes)
+      assert.equal(htmlRes.statusCode, 200)
+      assert.equal(htmlRes.headers['content-type'], 'text/html; charset=utf-8')
+      assert.equal(htmlRes.headers['content-security-policy'], EXPECTED_HTML_CSP)
+      assert.equal(htmlRes.body.toString('utf8'), CHART_HTML)
+
+      // Office without DSH's officeKit service: 503 with a clear message.
+      const noEngineReq = { method: 'GET', url: previewUrl({ scope: 'root', path: 'reports/sample.docx' }) }
+      const noEngineRes = makeRes()
+      await previewRoute.handler(noEngineReq, noEngineRes)
+      assert.equal(noEngineRes.statusCode, 503)
+      assert.equal(readJson(noEngineRes).ok, false)
+      assert.equal(readJson(noEngineRes).available, false)
+      assert.match(readJson(noEngineRes).error, /当前 DSH 缺少 Office 预览引擎/)
+      assert.equal(officeKitCalls.length, 0)
+
+      // With an officeKit service: convert is called with the documented
+      // request shape and foreground priority, and the returned PDF is served.
+      const fakePdf = Buffer.from('%PDF-1.7\nconverted by fake officeKit\n')
+      officeKit = {
+        async convert(request, signal) {
+          const read = await request.source.read(signal, 1024 * 1024)
+          officeKitCalls.push({ request, signal, bytes: read.bytes, version: read.version })
+          return { pdf: new Uint8Array(fakePdf), missingFonts: [], cacheKey: 'k', generation: 'g' }
+        },
+      }
+      const officeReq = { method: 'GET', url: previewUrl({ scope: 'root', path: 'reports/sample.xlsx' }) }
+      const officeRes = makeRes()
+      await previewRoute.handler(officeReq, officeRes)
+      assert.equal(officeRes.statusCode, 200)
+      assert.equal(officeRes.headers['content-type'], 'application/pdf')
+      assert.match(officeRes.headers['content-disposition'], /^inline; filename="sample\.pdf"/)
+      assert.ok(officeRes.body.equals(fakePdf))
+      assert.equal(officeKitCalls.length, 1)
+      const officeCall = officeKitCalls[0]
+      assert.equal(officeCall.request.extension, 'xlsx')
+      assert.equal(officeCall.request.priority, 'foreground')
+      assert.equal(typeof officeCall.request.source.key, 'string')
+      assert.equal(typeof officeCall.request.source.version, 'string')
+      assert.equal(officeCall.request.source.bytes, OFFICE_FIXTURE('xlsx').length)
+      assert.equal(typeof officeCall.request.source.read, 'function')
+      assert.ok(officeCall.signal instanceof AbortSignal, 'converter receives an AbortSignal timeout')
+      assert.ok(Buffer.from(officeCall.bytes).equals(OFFICE_FIXTURE('xlsx')))
+      assert.equal(officeCall.version, officeCall.request.source.version)
+
+      const previewPost = { method: 'POST', url: previewUrl({ scope: 'root', path: 'reports/chart.html' }) }
+      const previewPostRes = makeRes()
+      await previewRoute.handler(previewPost, previewPostRes)
+      assert.equal(previewPostRes.statusCode, 405)
 
       // Let the embedded app server reach a steady state before closing it.
       await new Promise((resolveWait) => setTimeout(resolveWait, 200))

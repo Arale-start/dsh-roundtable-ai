@@ -224,8 +224,9 @@ function normalizeAnswer(raw) {
   const content = typeof raw.text === 'string' ? raw.text.slice(0, 24_000) : ''
   const error = typeof raw.error === 'string' ? raw.error.slice(0, 2_000) : ''
   const ok = raw.ok === true && content.trim() !== ''
+  const aborted = raw.aborted === true || raw.errorKind === 'aborted'
   // A card with neither an answer nor a reason carries nothing worth keeping.
-  if (!ok && !error) return null
+  if (!ok && !error && !aborted) return null
   return {
     id,
     label: text(raw.label, 40) || id,
@@ -233,7 +234,9 @@ function normalizeAnswer(raw) {
     model: text(raw.model, 120),
     ok,
     text: content,
-    error,
+    error: error || (aborted ? '已停止' : ''),
+    errorKind: text(raw.errorKind, 40),
+    aborted,
     ms: Number.isFinite(raw.ms) ? raw.ms : 0,
     usage: normalizeUsage(raw.usage),
     context: normalizeContext(raw.context),
@@ -247,7 +250,8 @@ function normalizeHost(raw) {
   const content = typeof raw.text === 'string' ? raw.text.slice(0, 24_000) : ''
   const error = typeof raw.error === 'string' ? raw.error.slice(0, 2_000) : ''
   const ok = raw.ok === true && content.trim() !== ''
-  if (!ok && !error) return null
+  const aborted = raw.aborted === true || raw.errorKind === 'aborted'
+  if (!ok && !error && !aborted) return null
   return {
     id,
     label: text(raw.label, 40) || id,
@@ -255,7 +259,9 @@ function normalizeHost(raw) {
     model: text(raw.model, 120),
     ok,
     text: content,
-    error,
+    error: error || (aborted ? '已停止' : ''),
+    errorKind: text(raw.errorKind, 40),
+    aborted,
     ms: Number.isFinite(raw.ms) ? raw.ms : 0,
     usage: normalizeUsage(raw.usage),
     context: normalizeContext(raw.context),
@@ -292,10 +298,79 @@ function normalizeFailure(raw) {
   }
 }
 
+function normalizeIdList(raw) {
+  const seen = new Set()
+  const result = []
+  for (const item of (Array.isArray(raw) ? raw : [])) {
+    const id = text(item, 80)
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    result.push(id)
+    if (result.length >= 12) break
+  }
+  return result
+}
+
+function normalizeRetry(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const attempt = Number(raw.attempt)
+  const delayMs = Number(raw.delayMs)
+  const entry = {
+    attempt: Number.isFinite(attempt) ? Math.max(0, Math.min(99, Math.round(attempt))) : 0,
+    delayMs: Number.isFinite(delayMs) ? Math.max(0, Math.min(600_000, Math.round(delayMs))) : 0,
+    error: text(raw.error, 500),
+    errorKind: text(raw.errorKind, 40),
+    at: Number.isFinite(raw.at) ? raw.at : 0,
+  }
+  if (!entry.attempt && !entry.delayMs && !entry.error && !entry.errorKind) return null
+  return entry
+}
+
+function normalizeReassign(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const attempt = Number(raw.attempt)
+  const entry = {
+    fromWorkerId: text(raw.fromWorkerId, 80),
+    fromWorkerLabel: text(raw.fromWorkerLabel, 60),
+    toWorkerId: text(raw.toWorkerId, 80),
+    toWorkerLabel: text(raw.toWorkerLabel, 60),
+    toWorkerModel: text(raw.toWorkerModel, 120),
+    toWorkerColor: text(raw.toWorkerColor, 20),
+    actor: raw.actor === 'lead' ? 'lead' : 'supervisor',
+    reason: text(raw.reason, 300),
+    attempt: Number.isFinite(attempt) ? Math.max(0, Math.min(99, Math.round(attempt))) : 0,
+    failedMembers: normalizeIdList(raw.failedMembers),
+    at: Number.isFinite(raw.at) ? raw.at : 0,
+  }
+  if (!entry.fromWorkerId && !entry.fromWorkerLabel && !entry.toWorkerId && !entry.toWorkerLabel && !entry.actor) return null
+  return entry
+}
+
+function normalizeMemberFailure(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const attempt = Number(raw.attempt)
+  const entry = {
+    workerId: text(raw.workerId, 80),
+    workerLabel: text(raw.workerLabel ?? raw.label, 60),
+    workerModel: text(raw.workerModel ?? raw.model, 120),
+    taskId: text(raw.taskId, 20),
+    taskTitle: text(raw.taskTitle, 120),
+    error: text(raw.error, 500),
+    errorKind: text(raw.errorKind, 40),
+    attempt: Number.isFinite(attempt) ? Math.max(0, Math.min(99, Math.round(attempt))) : 0,
+    failedMembers: normalizeIdList(raw.failedMembers),
+    at: Number.isFinite(raw.at) ? raw.at : 0,
+  }
+  if (!entry.workerId && !entry.workerLabel && !entry.error) return null
+  return entry
+}
+
 function normalizeProject(raw) {
   if (!raw || typeof raw !== 'object') return null
   const tasks = (Array.isArray(raw.tasks) ? raw.tasks : []).slice(0, 5).map((task, index) => {
     const item = task && typeof task === 'object' ? task : {}
+    const reworks = Number(item.reworks)
+    const verifyRound = Number(item.verifyRound)
     return {
       id: text(item.id, 20) || `t${index + 1}`,
       title: text(item.title, 120),
@@ -313,8 +388,17 @@ function normalizeProject(raw) {
       status: text(item.status, 20) || 'done',
       acceptance: text(item.acceptance, 400),
       deliverable: item.deliverable === 'file' ? 'file' : 'text',
+      format: text(item.format, 20),
       dependsOn: (Array.isArray(item.dependsOn) ? item.dependsOn : []).map((id) => text(id, 20)).filter(Boolean).slice(0, 4),
       attempts: Number.isFinite(item.attempts) ? Math.max(1, Math.min(9, Math.round(item.attempts))) : 1,
+      reworks: Number.isFinite(reworks) ? Math.max(0, Math.min(9, Math.round(reworks))) : 0,
+      verifyRound: Number.isFinite(verifyRound) ? Math.max(0, Math.min(9, Math.round(verifyRound))) : 0,
+      retrying: item.retrying === true,
+      retry: normalizeRetry(item.retry),
+      reassign: normalizeReassign(item.reassign),
+      reassignedFrom: text(item.reassignedFrom, 60),
+      takenOverByLead: item.takenOverByLead === true,
+      memberFailure: normalizeMemberFailure(item.memberFailure),
       feedback: text(item.feedback, 600),
       verdict: item.verdict && typeof item.verdict === 'object'
         ? { pass: item.verdict.pass !== false, feedback: text(item.verdict.feedback, 600) }
@@ -331,6 +415,7 @@ function normalizeProject(raw) {
       usage: normalizeUsage(finalRaw.usage),
       context: normalizeContext(finalRaw.context),
       aborted: finalRaw.aborted === true,
+      stopped: finalRaw.stopped === true,
       failure: normalizeFailure(finalRaw.failure),
     }
     : null
@@ -351,6 +436,14 @@ function normalizeProject(raw) {
     fallback: raw.fallback === true,
     direct: raw.direct === true,
     aborted: raw.aborted === true || Boolean(final && final.aborted),
+    stopped: raw.stopped === true || Boolean(final && final.stopped),
+    failure: normalizeFailure(raw.failure),
+    failures: (Array.isArray(raw.failures) ? raw.failures : []).map(normalizeFailure).filter(Boolean).slice(-12),
+    failedMembers: normalizeIdList(raw.failedMembers),
+    memberFailures: (Array.isArray(raw.memberFailures) ? raw.memberFailures : [])
+      .map(normalizeMemberFailure)
+      .filter(Boolean)
+      .slice(-20),
     verifyRounds: Number.isFinite(raw.verifyRounds) ? Math.max(0, Math.min(9, Math.round(raw.verifyRounds))) : 0,
     gate,
   }
@@ -366,11 +459,28 @@ function normalizeRound(raw) {
   if (!content.trim() && !attachments.length) return null
   const answers = Array.isArray(raw.answers) ? raw.answers.map(normalizeAnswer).filter(Boolean) : []
   const at = Number.isFinite(raw.at) ? raw.at : 0
-  const elapsed = Number.isFinite(raw.elapsed) ? Math.max(0, Math.round(raw.elapsed)) : 0
+  // native-app writes `elapsedMs`; old builds and the legacy page write
+  // `elapsed`. Keep both (and the end timestamp) so a refresh does not lose
+  // the duration or the "完成于 HH:MM" line.
+  const elapsedSource = Number.isFinite(raw.elapsedMs) ? raw.elapsedMs : raw.elapsed
+  const elapsed = Number.isFinite(elapsedSource) ? Math.max(0, Math.round(elapsedSource)) : 0
+  const endedAt = Number.isFinite(raw.endedAt) ? Math.max(0, Math.round(raw.endedAt)) : 0
   const project = normalizeProject(raw.project)
   const host = normalizeHost(raw.host)
   const runId = typeof raw.runId === 'string' && /^run_[a-z0-9]+$/.test(raw.runId) ? raw.runId : ''
-  return { content, answers, attachments, at, elapsed, project, host, runId }
+  return {
+    content,
+    answers,
+    attachments,
+    at,
+    elapsed,
+    elapsedMs: elapsed,
+    endedAt,
+    stopped: raw.stopped === true,
+    project,
+    host,
+    runId,
+  }
 }
 
 /**

@@ -9,6 +9,7 @@
 //   GET /roundtable-ai        -> 302 to the running app
 //   GET /roundtable-ai/workspace       -> list a scope of the side Agent's artifact workspace
 //   GET /roundtable-ai/workspace/file  -> preview/download one artifact (text JSON, images raw)
+//   GET /roundtable-ai/workspace/preview -> inline HTML/PDF/image preview; Office via DSH officeKit -> PDF
 //   POST /roundtable-ai/workspace/open -> reveal an artifact folder/file in Explorer
 
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -38,6 +39,7 @@ const PREFERRED_PORT = Number.isInteger(Number(process.env.ROUNDTABLE_AI_PORT))
   ? Number(process.env.ROUNDTABLE_AI_PORT)
   : 4400
 const PROBE_TIMEOUT_MS = 1500
+const OFFICE_PREVIEW_TIMEOUT_MS = 90_000
 
 const textResult = (text) => [{ type: 'text', text }]
 
@@ -499,9 +501,10 @@ async function askRoundtable(service, args, exec, harnessBridge) {
   let answer = ''
   let ok = false
   let error = ''
-  // The native-facing server aborts on the first API/protocol failure and emits
-  // a deterministic lead report. Surface that report to the calling DSH Agent
-  // instead of the generic "no answer" error.
+  // The native-facing server emits project-aborted when the lead fails or when
+  // two distinct execution members fail (a single member is retried and then
+  // reassigned / taken over by the lead). Surface the deterministic report to
+  // the calling DSH Agent instead of the generic "no answer" error.
   if (architecture === 'project' && abortedEvent) {
     const report = asText(abortedEvent.report) || '本轮已中止，没有返回最终答案。'
     return {
@@ -1512,10 +1515,44 @@ export function apply(ctx) {
   ctx.effect(() => () => harnessBridge.dispose(), 'roundtable-ai: harness tool bridge')
   const nativeHarness = createNativeHarnessHost(ctx, harnessBridge)
   ctx.effect(() => () => nativeHarness.dispose(), 'roundtable-ai: native hidden harness agent')
+
+  // Office previews go through DSH's optional `officeKit` service (backed by the
+  // bundled LibreOffice). Read it per call so the route keeps working when the
+  // service is absent: workspace.js converts the throw below into a clear 503.
+  const convertOfficePreview = async ({ extension, source }) => {
+    let officeKit
+    try {
+      officeKit = typeof ctx.get === 'function' ? ctx.get('officeKit') : undefined
+    } catch {
+      officeKit = undefined
+    }
+    if (!officeKit || typeof officeKit.convert !== 'function') {
+      throw Object.assign(new Error('当前 DSH 缺少 Office 预览引擎'), { status: 503, available: false })
+    }
+    let result
+    try {
+      result = await officeKit.convert(
+        { extension, priority: 'foreground', source },
+        AbortSignal.timeout(OFFICE_PREVIEW_TIMEOUT_MS),
+      )
+    } catch (error) {
+      if (error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+        throw new Error(`Office 预览转换超时（${Math.round(OFFICE_PREVIEW_TIMEOUT_MS / 1000)} 秒）`)
+      }
+      throw error
+    }
+    const pdf = result && result.pdf
+    if (!pdf || typeof pdf.length !== 'number' || !pdf.length) {
+      throw new Error('Office 引擎没有返回 PDF 内容')
+    }
+    return pdf
+  }
+
   const workspaceHost = createWorkspaceHost({
     getBase: () => nativeHarness.workspaceBase(),
     readJsonRequest,
     sendJson,
+    convertOffice: convertOfficePreview,
   })
 
   for (const tool of createTools(service, harnessBridge)) {
@@ -1636,6 +1673,7 @@ export function apply(ctx) {
     for (const [path, handler, label] of [
       ['/roundtable-ai/workspace', 'handleList', 'workspace list'],
       ['/roundtable-ai/workspace/file', 'handleFile', 'workspace file'],
+      ['/roundtable-ai/workspace/preview', 'handlePreview', 'workspace preview'],
       ['/roundtable-ai/workspace/open', 'handleOpen', 'workspace open'],
     ]) {
       web.effect(() => web.webServer.register({
