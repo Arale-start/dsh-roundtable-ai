@@ -1,0 +1,11 @@
+node_modules/
+data/
+.env
+.env.*
+*.log
+private/
+.DS_Store
+Thumbs.db
+__pycache__/
+*.tmp
+_pending-review/

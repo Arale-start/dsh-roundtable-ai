@@ -1,0 +1,64 @@
+{
+  "name": "dsh-roundtable-ai",
+  "version": "0.1.0",
+  "description": "圆桌ai：在 DeepSeek Harness 侧边栏中打开 AI 圆桌，并把圆桌能力注册为 Harness 工具。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "harness-bridge.js",
+    "workspace.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "app",
+    "test"
+  ],
+  "engines": {
+    "dsh": "^0.3.0-rc.2"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Arale-start/dsh-roundtable-ai.git"
+  },
+  "homepage": "https://github.com/Arale-start/dsh-roundtable-ai#readme",
+  "bugs": {
+    "url": "https://github.com/Arale-start/dsh-roundtable-ai/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "multi-agent",
+    "roundtable",
+    "ai"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  },
+  "scripts": {
+    "check": "node --check index.js && node --check client.js && node --check harness-bridge.js && node --check workspace.js && node --check app/public/native-app.js && node --check app/public/native-app.styles.js && node --check app/public/native-legacy.styles.js && node --check app/public/native-seat-picker.js",
+    "smoke": "node test/smoke.mjs"
+  },
+  "license": "MIT"
+}
