@@ -1,12 +1,11 @@
 // 圆桌ai — Host half of the DeepSeek Harness plugin.
 //
-// The plugin runs the bundled AI Roundtable application on a loopback HTTP
-// server (preferring port 4400 so existing browser localStorage survives the
-// migration) and exposes the roundtable operations as Host tools.
+// The plugin runs the native panel's API backend on a loopback HTTP server and
+// exposes the roundtable operations as Host tools. There is no standalone web
+// UI or classic panel: the native panel reads API/assets through the DSH-origin
+// proxy routes below.
 //
 // Routes (registered through ctx.webServer):
-//   GET /roundtable-ai/boot   -> { ok, url, external, dataDir }
-//   GET /roundtable-ai        -> 302 to the running app
 //   GET /roundtable-ai/workspace       -> list a scope of the side Agent's artifact workspace
 //   GET /roundtable-ai/workspace/file  -> preview/download one artifact (text JSON, images raw)
 //   GET /roundtable-ai/workspace/preview -> inline HTML/PDF/image preview; Office via DSH officeKit -> PDF
@@ -21,7 +20,7 @@ import { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 
 import { createApp } from './app/src/server.js'
-import { createHarnessBridge, normalizeHarnessMode } from './harness-bridge.js'
+import { createHarnessBridge, normalizeHarnessMode, selectHarnessTools } from './harness-bridge.js'
 import { PRESET_SKILLS, SKILL_LIMITS } from './app/src/skills.js'
 import { createWorkspaceHost } from './workspace.js'
 
@@ -1403,9 +1402,7 @@ function createNativeHarnessHost(ctx, harnessBridge) {
     const presets = presetServices()
     const resolved = await presets.resolve(activePreset || undefined)
     const allTools = typeof ctx.tools.getAll === 'function' ? ctx.tools.getAll(agentHandle.agent) : []
-    const tools = (Array.isArray(allTools) ? allTools : [])
-      .map((tool) => (tool && typeof tool.name === 'string' ? tool.name : ''))
-      .filter(Boolean)
+    const tools = selectHarnessTools(allTools, 'native').map((tool) => tool.name)
     const working = service('workingDirectory')
     let workspace = ''
     try {
@@ -1437,7 +1434,7 @@ function createNativeHarnessHost(ctx, harnessBridge) {
     await permissionService.setPreset({ sessionId: agentHandle.agent.id, preset })
     const opened = harnessBridge.open({
       agent: agentHandle.agent,
-      mode: 'session',
+      mode: 'native',
       ttlMs: NATIVE_BRIDGE_TTL_MS,
     })
     if (!opened) throw Object.assign(new Error('当前没有可用的 Harness 工具'), { status: 503 })
@@ -1793,41 +1790,5 @@ export function apply(ctx) {
         },
       }), `roundtable-ai: ${targetPrefix} proxy`)
     }
-    web.effect(() => web.webServer.register({
-      kind: 'exact',
-      path: '/roundtable-ai/boot',
-      auth: 'anonymous',
-      async handler(req, res) {
-        if (req.method !== 'GET' && req.method !== 'HEAD') {
-          sendJson(res, 405, { ok: false, error: 'method not allowed' })
-          return
-        }
-        try {
-          const state = await service.ready
-          sendJson(res, 200, {
-            ok: true,
-            url: state.url,
-            external: state.external,
-            dataDir: DATA_DIR,
-          })
-        } catch (error) {
-          sendJson(res, 503, { ok: false, error: errorText(error) })
-        }
-      },
-    }), 'roundtable-ai: boot route')
-    web.effect(() => web.webServer.register({
-      kind: 'exact',
-      path: '/roundtable-ai',
-      auth: 'anonymous',
-      async handler(req, res) {
-        try {
-          const state = await service.ready
-          res.writeHead(302, { location: `${state.url}/`, 'cache-control': 'no-store' })
-          res.end()
-        } catch (error) {
-          sendJson(res, 503, { ok: false, error: errorText(error) })
-        }
-      },
-    }), 'roundtable-ai: open redirect')
   })
 }

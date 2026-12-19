@@ -16,9 +16,11 @@
 
 import {
   RAW_TOOL_MARKUP_ERROR,
+  buildToolFinalizeMessages,
   buildRequestContext,
   callProvider,
   httpErrorKind,
+  isDeepSeekOfficial,
   looksLikeRawToolMarkup,
   mergeUsage,
   networkErrorText,
@@ -94,11 +96,13 @@ export async function streamProvider(provider, options) {
     ? Number(options.maxToolRounds)
     : 6
   const maxToolRounds = toolDefinitions.length && toolExecutor
-    ? Math.max(0, Math.min(16, Math.trunc(configuredRounds)))
+    ? Math.max(0, Math.min(24, Math.trunc(configuredRounds)))
     : 0
   // Safety cap for one assistant turn (not a model-account quota).
   const maxCallsPerTurn = 16
   const messages = Array.isArray(options.messages) ? options.messages.slice() : []
+  const initialMessages = messages.map((message) => ({ ...message }))
+  const toolLog = []
   let mergedUsage = null
   /** @type {{input:number,output:number,total:number,cacheRead:number}|null} */
   let lastUsage = null
@@ -165,6 +169,8 @@ export async function streamProvider(provider, options) {
       return fail(abortedStreamText(), { apiError: false, errorKind: 'aborted', aborted: true })
     }
     const useTools = maxToolRounds > 0 && !toolFallback && iteration < maxToolRounds
+    const finalizing = maxToolRounds > 0 && !toolFallback && iteration >= maxToolRounds && toolLog.length > 0
+    const requestMessages = finalizing ? buildToolFinalizeMessages(initialMessages, toolLog) : messages
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     const onExternalAbort = () => controller.abort()
@@ -181,7 +187,7 @@ export async function streamProvider(provider, options) {
       },
       body: JSON.stringify({
         model: provider.model,
-        messages,
+        messages: requestMessages,
         stream: true,
         ...(useTools ? { tools: toolDefinitions, tool_choice: 'auto' } : {}),
         // Ask for the final usage chunk; providers that ignore it simply omit it.
@@ -191,7 +197,7 @@ export async function streamProvider(provider, options) {
     })
     try {
       lastRequest = {
-        messages: messages.map((message) => ({ ...message })),
+        messages: requestMessages.map((message) => ({ ...message })),
         tools: useTools ? toolDefinitions : [],
       }
       // Usage belongs to this request only; context.total must reflect the last
@@ -451,6 +457,7 @@ export async function streamProvider(provider, options) {
         messages.push({
           role: 'assistant',
           content: hopContent,
+          ...(isDeepSeekOfficial(provider) && hopReasoning ? { reasoning_content: hopReasoning } : {}),
           tool_calls: hopCalls.map((call) => ({
             id: call.id,
             type: 'function',
@@ -459,11 +466,13 @@ export async function streamProvider(provider, options) {
         })
         for (const [index, call] of hopCalls.entries()) {
           const result = await runTool(call, index)
+          const toolText = String((result && result.text) || (result && result.isError ? '工具调用失败' : '（工具没有返回文本）'))
+          toolLog.push({ name: call.name, isError: Boolean(result && result.isError), text: toolText })
           messages.push({
             role: 'tool',
             tool_call_id: call.id,
             name: call.name,
-            content: String((result && result.text) || (result && result.isError ? '工具调用失败' : '（工具没有返回文本）')).slice(0, 16_000),
+            content: toolText.slice(0, 16_000),
           })
         }
         iteration += 1

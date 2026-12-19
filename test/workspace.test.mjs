@@ -1417,13 +1417,14 @@ describe('index.js route registration', () => {
         '/roundtable-ai/harness-info',
         '/roundtable-ai/harness/open',
         '/roundtable-ai/harness/close',
-        '/roundtable-ai/boot',
         '/roundtable-ai/harness-bridge',
         '/roundtable-ai/shared',
         '/roundtable-ai/api',
       ]) {
         assert.ok(routes.has(path), `existing route ${path} stays registered`)
       }
+      assert.equal(routes.has('/roundtable-ai/boot'), false, 'classic boot route is removed')
+      assert.equal(routes.has('/roundtable-ai'), false, 'web redirect route is removed')
       assert.ok(tools.size >= 7, 'roundtable tools still register')
 
       const listRoute = routes.get('/roundtable-ai/workspace')

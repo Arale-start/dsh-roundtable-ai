@@ -113,6 +113,16 @@ describe('harness bridge selection', () => {
       assert.ok(all.includes(exposed), `${exposed} must remain available to a session-mode roundtable`)
     }
   })
+
+  it('native mode exposes only work tools and keeps web access', () => {
+    const native = selectHarnessTools(fakeToolList, 'native').map((item) => item.name)
+    for (const exposed of ['read', 'glob', 'grep', 'web_search', 'web_fetch', 'load_workspace_dependencies', 'write', 'pwsh']) {
+      assert.ok(native.includes(exposed), `${exposed} should be available to native roundtable workers`)
+    }
+    for (const blocked of ['workflow', 'roundtable_ask', 'plugin_manager', 'subagent', 'send_message', 'schedule_create', 'todo_write', 'run_code', 'cua_click']) {
+      assert.ok(!native.includes(blocked), `${blocked} must not be exposed in native mode`)
+    }
+  })
 })
 
 describe('harness bridge runtime', () => {

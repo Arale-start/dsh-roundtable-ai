@@ -33,7 +33,7 @@ export const DEFAULT_PROVIDERS = Object.freeze([
   {
     id: 'deepseek',
     label: 'DeepSeek',
-    model: 'deepseek-chat',
+    model: 'deepseek-flash',
     endpoint: 'https://api.deepseek.com/chat/completions',
   },
   {

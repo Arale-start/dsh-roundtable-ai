@@ -8,7 +8,7 @@
 
 import { randomBytes, randomUUID } from 'node:crypto'
 
-export const HARNESS_MODES = Object.freeze(['off', 'readonly', 'workflow', 'all'])
+export const HARNESS_MODES = Object.freeze(['off', 'readonly', 'workflow', 'all', 'native'])
 
 const READONLY_NAMES = new Set([
   'read',
@@ -20,6 +20,19 @@ const READONLY_NAMES = new Set([
 ])
 
 const WORKFLOW_NAMES = new Set([...READONLY_NAMES, 'workflow'])
+
+// The native roundtable panel only needs work tools. Keeping this list small
+// makes every model request cheaper, avoids exposing session/subagent/schedule
+// management to external models, and removes tools that caused tool-loop
+// distraction (roundtable recursion, workflow orchestration, etc.).
+const NATIVE_NAMES = new Set([
+  ...READONLY_NAMES,
+  'write',
+  'edit',
+  'apply_patch',
+  'pwsh',
+  'read_image',
+])
 
 // 'all' still must not let an external model control the DSH session, the
 // plugin inventory, the user's schedules, or asynchronous subagent inboxes.
@@ -52,6 +65,7 @@ const MODE_LIMITS = Object.freeze({
   workflow: { maxCalls: 64, maxToolRounds: 12 },
   all: { maxCalls: 256, maxToolRounds: 16 },
   session: { maxCalls: 256, maxToolRounds: 16 },
+  native: { maxCalls: 256, maxToolRounds: 16 },
 })
 
 const BRIDGE_TTL_MS = 310_000
@@ -129,6 +143,7 @@ export function selectHarnessTools(allTools, mode) {
     if (mode === 'session') allowed = true
     else if (mode === 'readonly') allowed = READONLY_NAMES.has(name)
     else if (mode === 'workflow') allowed = WORKFLOW_NAMES.has(name)
+    else if (mode === 'native') allowed = NATIVE_NAMES.has(name)
     else if (mode === 'all') {
       allowed = !ALL_DENY.has(name) && !ALL_DENY_PREFIXES.some((prefix) => name.startsWith(prefix))
     }

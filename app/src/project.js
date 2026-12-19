@@ -1,6 +1,7 @@
 // 项目组模式（主管调度）：主管拆任务 → worker 并行执行、逐任务流水线验收/返工 →
-// 主管汇总裁决。成员上游失败会先等待重试一次，仍失败则改派空闲成员或由主管接管；
-// 两个及以上不同成员失败才中止，主管自身失败仍立即中止；用户可随时停止本轮。
+// 主管汇总裁决。成员上游失败后不等待重试：立即改派给空闲的未失败成员，没有空闲
+// 成员则由主管接管；失败成员不再接任务。只有主管也失败（没有可继续执行/验收/
+// 汇总的人）才中止；用户可随时停止本轮。
 //
 // 和圆桌不同，这里有一个固定拓扑：一个 lead + 若干 worker。谁来演这些位置
 // 由座位决定，每个座位绑定的成员卡只改变它的身份和产出规范，不改变拓扑。
@@ -18,7 +19,6 @@
 //   task-start      {taskId, workerId, workerLabel, workerModel, workerColor, attempt, retry}
 //   task-delta      {taskId, text}
 //   task-done       {taskId, result}
-//   task-retry      {taskId, workerId, workerLabel, attempt, delayMs, error, errorKind}
 //   task-reassign   {taskId, fromWorkerId, fromWorkerLabel, toWorkerId, toWorkerLabel,
 //                    toWorkerModel, toWorkerColor, actor:'supervisor'|'lead', reason, attempt, failedMembers}
 //   member-failed   {workerId, label, model, taskId, error, errorKind, failedMembers}
@@ -44,12 +44,8 @@ export const PROJECT_LIMITS = Object.freeze({
   maxTasks: 5,
   /** 未通过的任务最多返工几次（不含初次执行）。1 = 失败任务最多执行 2 次。 */
   maxReworks: 1,
-  /** 同一批并行执行的任务数上限（接 Harness 子进程后防止资源爆炸）。 */
-  maxConcurrency: 3,
-  /** 同一任务在同一 worker 上失败后，等待多久重试一次（每个任务每个 worker 只重试一次）。 */
-  retryDelayMs: 5_000,
-  /** 挂掉多少个不同执行成员后中止本轮（重试仍失败的成员才计数）。 */
-  maxFailedMembers: 2,
+  /** 同一批并行执行的任务数上限；与 maxTasks 对齐，尽量把所有可执行任务同时跑起来。 */
+  maxConcurrency: 5,
 })
 
 /** How much of the conversation the supervisor and workers get to see. */
@@ -147,6 +143,8 @@ const LEAD_PROTOCOL = [
   '3. 收齐结果后统一校验：结论是否一致、有没有冲突或遗漏，最后给出完整答案；',
   '4. 不要把所有工作都自己做完，也不要假装执行成员已经做过你没看到的事。',
   '5. 缺信息时先看能不能合理假设；只有答案会改变方向、架构或运行环境的阻塞问题才值得先问用户，用户回答后不得再次提问；',
+  '6. 只拆生产/制作/修复/调研/交付类任务。验收、复核、检查、质检、报告存档由系统的主管验收阶段统一完成，不要拆成独立子任务；',
+  '7. 能并行的任务不要写成串行依赖；只有后一个任务真的需要前一个任务的产物时才写 dependsOn；',
 ].join('\n')
 
 /**
@@ -273,6 +271,8 @@ const WORKER_PROTOCOL = [
   '3. 如果任务信息不足，先说明缺口，再在你做得到的范围内给出结果；',
   '4. 输出保持紧凑：结论先行，不要写大段背景和过程复盘，默认不超过 400 字；',
   '5. 交付前对照「验收标准」逐条自检：不满足就补齐，不要把半成品交上来。',
+  '6. 交付文件类任务必须真的用工具把成品写入工作区；写完用工具确认文件存在且大小大于 0，再结束。不要只在回答里声称文件已生成。',
+  '7. 回答里引用交付文件时用短文件名即可，不要贴完整绝对路径或源文件地址；界面会自动生成文件卡片。',
 ].join('\n')
 
 const SYNTH_PROTOCOL = [
@@ -284,6 +284,7 @@ const SYNTH_PROTOCOL = [
   '3. 不要输出“关键分歧/已裁决/成员遗漏/内部检查”这类过程性小标题，也不要写 # 一级标题；',
   '4. 默认控制在 200–400 字；用户明确要求详细时才展开；',
   '5. 不要编造执行成员没有给出的结果，没核实的地方用一句话带过即可。',
+  '6. 不要在正文里粘贴完整本地路径、源文件地址或中间脚本路径；最终交付文件只用短文件名或简短标题列出即可，界面会在答案下方自动展示文件卡片。',
 ].join('\n')
 
 const DIRECT_PROTOCOL = [
@@ -325,7 +326,10 @@ const VERIFY_PROTOCOL = [
   '1. 满足验收标准才 pass；缺失、跑题、关键信息不足则 fail，并给出可执行的重做反馈；',
   '2. 若任务指定了交付格式（例如 PPT/Excel），检查产出是否按该格式交付；除非用户明确要求网页/交互页面，不能用 HTML 替代 PPT/Excel；',
   '3. 不要自己替成员补产出，不要因为“差不多”就放行；',
-  '4. 只输出 JSON，不要解释、不要 markdown 围栏，格式：',
+  '4. 只依据该任务的验收标准和用户明确要求判定；验收标准没有要求的文件、额外报告或可选改进，不得作为 fail 的理由；',
+  '5. 只有阻塞问题才 fail；如果交付物满足验收标准就 pass，不要为了“更完美”要求返工；',
+  '6. fail 时 feedback 只写必须修复的阻塞点，最多 5 条，每条给可执行动作；不要要求成员新增不必要的报告或文件；',
+  '7. 只输出 JSON，不要解释、不要 markdown 围栏，格式：',
   '{"verdicts":[{"taskId":"<任务 id>","pass":true,"feedback":""}]}',
 ].join('\n')
 
@@ -565,6 +569,7 @@ export async function planWithLead(lead, leadCard, { question, history, seats, m
     answered ? `${answered}\n\n` : '',
     '先判断复杂度：如果是简单问题（寒暄、单一事实、简短建议，不需要多人分工/验收），你自己直接回答，不要拆任务；',
     '只有复杂问题才拆成 2–' + PROJECT_LIMITS.maxTasks + ' 个可以并行执行的子任务。',
+    '只拆生产/制作/修复/调研/交付类子任务；验收、复核、检查、质检、报告存档由系统的统一验收阶段完成，不要单独拆成任务。能并行的任务不要写成串行依赖；只有后一个任务真的需要前一个任务的产物时才写 dependsOn。',
     `交付格式（重要）：${FORMAT_PRIORITY_RULE}用户指定了格式时，在对应交付任务的 format 字段写明（pptx/docx/xlsx/pdf/html/md/txt/csv/png/other，纯文本任务可省略）。`,
     canAsk
       ? '如果缺少会实质改变制作方向、整体架构或运行环境的阻塞信息，你可以先问用户；能合理假设的不要问，风格偏好等低影响细节不要问。'
@@ -817,10 +822,9 @@ function failureAdvice(failure) {
  * Deterministic lead-voice abort/stop notice. No extra model call is made: the
  * user asked for the round to stop and explain what happened immediately.
  *
- * Three shapes share this builder:
+ * Two shapes share this builder:
  *   - 用户停止（stopped）：「本轮已由用户停止」，不算故障、不发 failure；
- *   - 两个不同成员失败（abortedByMembers）：说明第 2 个成员失败与重试/改派情况；
- *   - 主管自身失败（plan/verify/synthesis/接管执行）：沿用 fail-fast 说明。
+ *   - 主管也失败（没有可继续执行/验收/汇总的人）：说明失败、改派/接管情况。
  */
 export function buildAbortReport({
   failure,
@@ -830,15 +834,13 @@ export function buildAbortReport({
   resultsByTask,
   usage,
   stopped = false,
-  abortedByMembers = false,
-  retries,
   reassignments,
+  allExecutorsFailed = false,
 }) {
   const list = Array.isArray(tasks) ? tasks : []
   const results = resultsByTask instanceof Map ? resultsByTask : new Map()
   const failureList = (Array.isArray(failures) ? failures : (failure ? [failure] : [])).filter(Boolean)
   const memberIds = Array.isArray(failedMembers) ? failedMembers : []
-  const retryList = Array.isArray(retries) ? retries : []
   const reassignList = Array.isArray(reassignments) ? reassignments : []
   const done = list.filter((task) => {
     const result = results.get(task.id)
@@ -862,9 +864,6 @@ export function buildAbortReport({
   const memberLine = memberIds.length
     ? `- 已失败成员：${memberIds.map((id) => memberLabel(id)).join('、')}（${memberIds.length} 个不同成员）`
     : ''
-  const retryLine = `- 重试情况：${retryList.length
-    ? retryList.map((item) => `${item.workerLabel || item.workerId} 在子任务 ${item.taskId} 失败后等待 ${item.delayMs}ms 重试（第 ${item.attempt} 次尝试）`).join('；')
-    : '本轮没有发生同成员重试'}`
   const reassignLine = `- 改派/接管情况：${reassignList.length
     ? reassignList.map((item) => (item.actor === 'lead'
       ? `${item.taskId} 由 ${item.fromWorkerLabel} 改由主管接管执行`
@@ -877,7 +876,6 @@ export function buildAbortReport({
       '',
     ]
     if (memberLine) lines.push(memberLine)
-    if (retryList.length) lines.push(retryLine)
     if (reassignList.length) lines.push(reassignLine)
     if (list.length) lines.push(statusLine)
     if (usageLine) lines.push(usageLine)
@@ -897,29 +895,11 @@ export function buildAbortReport({
     `- 错误详情：${safeFailure.error || '上游没有给出可用错误信息'}`,
   ]
 
-  if (abortedByMembers) {
-    const lines = [
-      '**本轮已中止。** 第 2 个执行成员也失败了（达到 2 个不同成员失败的中止阈值），立即停止：不再调度剩余任务，未完成的任务不再验收/返工，没有生成最终汇总。',
-      '',
-      ...failureHead,
-      memberLine,
-      retryLine,
-      reassignLine,
-    ]
-    if (list.length) lines.push(statusLine)
-    if (usageLine) lines.push(usageLine)
-    lines.push(
-      '',
-      '这不是单个成员的偶发故障：两个不同成员的上游 API/协议调用都失败了，继续重跑只会重复消耗时间和 token，所以本轮已中止。',
-      '',
-      `建议：${failureAdvice(safeFailure)}`,
-    )
-    return lines.join('\n')
-  }
-
-  // 主管自身失败（plan / direct / verify / synthesis / 接管执行）：仍然立即中止。
+  // 主管失败意味着没有可继续执行/验收/汇总的人，立即中止。
   let intro = '**本轮已中止。** 主管在收到 API/协议失败后立即停止：没有继续执行剩余子任务，没有进入验收、返工或再次汇总。'
-  if (safeFailure.phase === 'plan' || safeFailure.phase === 'direct') {
+  if (allExecutorsFailed) {
+    intro = '**本轮已中止。** 所有成员（含主管）都已失败，没有可继续执行、验收或汇总的人：立即停止，不再调度剩余任务，未完成的任务不再验收/返工，没有生成最终汇总。'
+  } else if (safeFailure.phase === 'plan' || safeFailure.phase === 'direct') {
     intro = '**本轮已中止。** 主管在规划阶段就遇到上游 API/协议失败，立即停止：没有拆解任务，没有进入验收、返工或汇总。'
   } else if (safeFailure.phase === 'verify') {
     intro = '**本轮已中止。** 主管在验收阶段遇到上游 API/协议失败，立即停止：没有完成验收或返工，也没有进入最终汇总。'
@@ -930,7 +910,6 @@ export function buildAbortReport({
   }
   const lines = [intro, '', ...failureHead]
   if (memberLine) lines.push(memberLine)
-  if (retryList.length) lines.push(retryLine)
   if (reassignList.length) lines.push(reassignLine)
   if (list.length) lines.push(statusLine)
   if (usageLine) {
@@ -940,14 +919,16 @@ export function buildAbortReport({
     '',
     '这不是任务内容质量问题，所以没有返工；上游 API 已经失败，继续重跑只会重复消耗时间和 token。',
     '',
-    `建议：${failureAdvice(safeFailure)}`,
+    `建议：${allExecutorsFailed
+      ? '所有可用座位（含主管）都失败了；请分别检查这些座位的 API 地址、Key 余额/权限、限流/超时和模型名，修复后再试。'
+      : failureAdvice(safeFailure)}`,
   )
   return lines.join('\n')
 }
 
 /**
  * 执行一个子任务（流式）。feedback 存在时是返工；handoffNote 是改派/主管接管说明；
- * retry 标记本次执行是否是同一 worker 失败后的 5s 重试（对应 task-start.retry）。
+ * retry 仅为旧事件字段保留兼容；上游失败不再自动重试，新运行恒为 false。
  */
 export async function runTask(worker, workerCard, task, {
   question,
@@ -962,6 +943,11 @@ export async function runTask(worker, workerCard, task, {
   handoffNote = '',
 }) {
   const workspacePath = normalizeWorkspace(workspace)
+  task.status = 'running'
+  task.text = ''
+  task.currentTool = ''
+  task.reasoning = ''
+  task.verifying = false
   emit({
     type: 'task-start',
     taskId: task.id,
@@ -983,10 +969,11 @@ export async function runTask(worker, workerCard, task, {
     `用户这一轮的完整需求：\n${clip(question, PROJECT_CONTEXT.maxQuestionChars)}`,
     '',
     `主管分给你的子任务「${task.title}」：\n${task.brief}`,
+    `\n验收标准（必须逐条满足；主管验收时也按它检查）：\n${task.acceptance || task.brief}`,
     task.deliverable === 'file'
       ? workspacePath
-        ? `\n产出类型：文件${format ? `（交付格式：${formatLabelText}）` : ''}。请把成品文件写入本次会话工作区（${workspacePath}），并在回答里给出完整文件路径；不要写到该目录之外。${formatRule}`
-        : `\n产出类型：文件${format ? `（交付格式：${formatLabelText}）` : ''}。请在回答里给出成品内容和建议文件名（接工具后由你落盘并给出路径）。${formatRule}`
+        ? `\n产出类型：文件${format ? `（交付格式：${formatLabelText}）` : ''}。请用工具把成品文件实际写入本次会话工作区（${workspacePath}）；不要写到该目录之外。完成前必须用工具确认每个交付文件存在且大小大于 0，然后再结束。最终回答用短文件名列出交付物，不要贴完整绝对路径。${formatRule}`
+        : `\n产出类型：文件${format ? `（交付格式：${formatLabelText}）` : ''}。请在回答里给出成品内容和建议文件名（接工具后由你落盘并确认文件存在）。${formatRule}`
       : `\n产出类型：文本。${formatRule}`,
     handoffNote ? `\n${handoffNote}` : '',
     task.feedback ? `\n主管验收未通过，请按反馈返工：\n${task.feedback}` : '',
@@ -998,11 +985,39 @@ export async function runTask(worker, workerCard, task, {
     fetchImpl,
     timeoutMs,
     signal,
-    onDelta: (text) => emit({ type: 'task-delta', taskId: task.id, text }),
-    onReasoning: reasoningEmitter(emit, { phase: 'task', taskId: task.id }),
-    ...createToolEventReporter(emit, { phase: 'task', taskId: task.id }),
+    onDelta: (text) => {
+      task.text = `${task.text || ''}${text}`.slice(-16_000)
+      emit({ type: 'task-delta', taskId: task.id, text })
+    },
+    onReasoning: (() => {
+      const forward = reasoningEmitter(emit, { phase: 'task', taskId: task.id })
+      return (text) => {
+        task.reasoning = `${task.reasoning || ''}${text}`.slice(-8_000)
+        forward(text)
+      }
+    })(),
+    ...(() => {
+      const reporter = createToolEventReporter(emit, { phase: 'task', taskId: task.id })
+      return {
+        onToolStart: (info) => {
+          task.currentTool = info.summary || info.name || ''
+          reporter.onToolStart(info)
+        },
+        onToolEnd: (info, toolResult) => {
+          if (task.currentTool === (info.summary || info.name || '')) task.currentTool = ''
+          reporter.onToolEnd(info, toolResult)
+        },
+      }
+    })(),
     ...(harness || {}),
+    // File tasks often need more than one tool round to write and verify the
+    // deliverable; giving a little more headroom avoids a full rework caused by
+    // a report/secondary file missing at the old 16-round cap.
+    maxToolRounds: Math.max(Number(harness && harness.maxToolRounds) || 0, task.deliverable === 'file' ? 24 : 16),
   })
+  task.status = result && result.ok === true ? 'done' : 'error'
+  task.currentTool = ''
+  if (result && typeof result.text === 'string') task.text = result.text.slice(0, 16_000)
   emit({ type: 'task-done', taskId: task.id, result })
   return result
 }
@@ -1034,7 +1049,7 @@ async function synthesize(lead, leadCard, { question, tasks, results, memories, 
     '执行成员的产出：',
     lines.join('\n\n'),
     '',
-    `交付物要求：${FORMAT_PRIORITY_RULE}最终答案里给出成品文件路径（如有）。`,
+    `交付物要求：${FORMAT_PRIORITY_RULE}最终答案里只在需要时用短文件名列出最终交付物（不要完整路径/中间脚本路径）；界面会自动生成文件卡片。`,
     ...(requestedFormats.length ? [`本轮任务的交付格式：${requestedFormats.join('、')}；必须按这些格式交付，不能擅自用 HTML 替代 PPT/Excel。`] : []),
     '',
     '请按主管职责汇总裁决，给用户一个完整答案。',
@@ -1057,16 +1072,16 @@ async function synthesize(lead, leadCard, { question, tasks, results, memories, 
  * 项目组的一轮完整流程。
  *
  * 执行段采用「按任务 flow」的流水线：
- *   - 每个任务：等依赖任务执行完成 → 执行（失败自动重试/改派/主管接管）→ 立即验收；
+ *   - 每个任务：等依赖任务执行完成 → 执行（失败立即改派/主管接管）→ 立即验收；
  *   - 验收未通过且未超过 maxReworks 时立即返工，再验收；
  *   - 验收调用全局串行（一次只验收一个任务），worker 执行并行受 maxConcurrency 限制；
  *   - 全部任务验收/返工结束后才进入汇总裁决。
  *
  * 容错：
- *   - worker 失败：同一 worker 等待 retryDelayMs 重试一次；仍失败记录 member-failed，
- *     优先改派当前空闲且未失败的 worker，没有空闲则由主管接管（用 lead 的 seat/card）；
- *     两个不同成员失败才中止；失败成员不再被分配任务，其 pending 任务立即改派；
- *   - 主管 plan/verify/synthesis（以及主管接管执行）失败仍然立即中止；
+ *   - worker 失败：不等待重试，立即记录 member-failed 并改派给当前空闲且未失败的
+ *     worker；没有空闲则由主管接管（用 lead 的 seat/card）。失败成员不再被分配任务，
+ *     其 pending 任务立即改派；只有主管也失败（没有可继续执行/验收/汇总的人）才中止；
+ *   - 主管 plan/verify/synthesis（以及主管接管执行）失败立即中止；
  *   - request.signal（或 request.externalSignal）触发时按用户停止处理：取消在途、停止调度、
  *     发 project-aborted{stopped:true, failure:null} 与 all-done{stopped:true}，不算故障。
  *
@@ -1083,7 +1098,6 @@ async function synthesize(lead, leadCard, { question, tasks, results, memories, 
  *   workspace?: string,
  *   signal?: AbortSignal,
  *   externalSignal?: AbortSignal,
- *   retryDelayMs?: number,
  *   harness?: { tools: any[], toolExecutor: (call: any) => Promise<any>, maxToolRounds?: number },
  * }} request
  */
@@ -1096,13 +1110,12 @@ export async function runProjectStream(request) {
   const externalSignal = pickExternalSignal(request)
   const runAbort = new AbortController()
   let stopped = false
+  let liveCheckpointTimer = 0
   let fatalFailure = null
-  let memberAbortFailure = null
-  /** 去重后的失败成员 id（按失败顺序）；>= maxFailedMembers 才中止。 */
+  /** 去重后的失败成员 id（按失败顺序），主管失败时也包含主管。 */
   const failedMembers = []
   /** 每个失败成员对应的 failure 记录（project-aborted.failures 与中止报告用）。 */
   const memberFailures = []
-  const retryRecords = []
   const reassignRecords = []
   let wakeWaiters = () => {}
   const abortRun = () => {
@@ -1122,7 +1135,7 @@ export async function runProjectStream(request) {
     if (externalSignal.aborted) onExternalAbort()
     else externalSignal.addEventListener('abort', onExternalAbort, { once: true })
   }
-  const shouldStop = () => stopped || Boolean(fatalFailure) || Boolean(memberAbortFailure)
+  const shouldStop = () => stopped || Boolean(fatalFailure)
 
   try {
     const question = typeof request.question === 'string' ? request.question.trim() : ''
@@ -1182,11 +1195,6 @@ export async function runProjectStream(request) {
     const busyWorkers = new Map()
     const executedWaiters = new Map()
     let verifyTail = Promise.resolve()
-    const retryDelayMs = Number.isFinite(Number(request.retryDelayMs))
-      ? Math.max(0, Math.min(60_000, Math.trunc(Number(request.retryDelayMs))))
-      : PROJECT_LIMITS.retryDelayMs
-    const maxFailedMembers = Math.max(1, PROJECT_LIMITS.maxFailedMembers)
-
     const snapshot = (phase) => ({
       phase,
       verifyRounds,
@@ -1213,6 +1221,13 @@ export async function runProjectStream(request) {
         verifyRound: task.verifyRound || 0,
         verdict: task.verdict || null,
         feedback: task.feedback || '',
+        // Live progress is checkpointed while the run is active so a panel
+        // remount can still show which worker is doing what.
+        status: task.status || 'pending',
+        text: String(task.text || '').slice(0, 4000),
+        currentTool: task.currentTool || '',
+        reasoning: String(task.reasoning || '').slice(-1200),
+        verifying: task.verifying === true,
       })),
       results: Object.fromEntries([...resultsByTask.entries()].map(([id, result]) => [id, {
         ok: result && result.ok === true,
@@ -1230,15 +1245,18 @@ export async function runProjectStream(request) {
     const runStartedAt = Date.now()
     const usageOfRun = () => usageTokensOf(
       planUsage,
-      [...resultsByTask.values()],
+      [...resultsByTask.values()].map((result) => result && result.usage),
       verifyUsage,
       finalResult && finalResult.usage,
     )
     const recordFatalFailure = (result, phase, seat, task) => {
-      if (stopped || fatalFailure || memberAbortFailure) return false
+      if (stopped || fatalFailure) return false
       if (!result || result.ok === true) return false
       if (result.apiError === false || result.aborted === true) return false
       fatalFailure = makeFailure({ result, phase, seat, task })
+      if (seat && seat.id && !failedMembers.includes(seat.id)) {
+        failedMembers.push(seat.id)
+      }
       abortRun()
       return true
     }
@@ -1254,7 +1272,6 @@ export async function runProjectStream(request) {
         resultsByTask,
         usage,
         stopped: true,
-        retries: retryRecords,
         reassignments: reassignRecords,
       })
       finalResult = {
@@ -1286,13 +1303,14 @@ export async function runProjectStream(request) {
       emit({ type: 'all-done', mode: 'project', stopped: true })
       return true
     }
-    /** 致命失败（主管自身）或两个不同成员失败：中止并给出确定性报告。 */
+    /** 主管失败：没有可继续执行/验收/汇总的人，中止并给出确定性报告。 */
     const finishAborted = () => {
       if (stopped) return finishStopped()
-      const failure = fatalFailure || memberAbortFailure
+      const failure = fatalFailure
       if (!failure) return false
-      const abortedByMembers = !fatalFailure && Boolean(memberAbortFailure)
-      const failures = fatalFailure ? [...memberFailures, fatalFailure] : memberFailures.slice()
+      const allExecutorsFailed = workers.length === 0
+        || workers.every((worker) => failedMembers.includes(worker.id))
+      const failures = [...memberFailures, fatalFailure]
       const usage = usageOfRun()
       const report = buildAbortReport({
         failure,
@@ -1302,9 +1320,8 @@ export async function runProjectStream(request) {
         resultsByTask,
         usage,
         stopped: false,
-        abortedByMembers,
-        retries: retryRecords,
         reassignments: reassignRecords,
+        allExecutorsFailed,
       })
       finalResult = {
         ok: false,
@@ -1401,7 +1418,10 @@ export async function runProjectStream(request) {
         fetchImpl: request.fetchImpl,
         timeoutMs: request.timeoutMs,
         clarify: gate && clarifyAnswers ? { gate, answers: clarifyAnswers } : null,
-        harness,
+        // 规划阶段故意不挂 Harness 工具：拆解只需要用户需求/历史，不需要
+        // 调用工具；带工具会让部分模型（如 DeepSeek）返回非结构化 DSML，
+        // 既触发协议中止又白白消耗大量 token。工具留给成员执行与验收。
+        harness: null,
         emit,
         workspace,
         signal: runAbort.signal,
@@ -1504,6 +1524,21 @@ export async function runProjectStream(request) {
       saveCheckpoint(snapshot('executing'))
     }
 
+    // Keep the run checkpoint fresh while workers are running. A panel remount
+    // can then show live task status/current tool instead of an all-pending plan,
+    // and a crashed/closed panel can resume with the latest progress.
+    if (!liveCheckpointTimer) {
+      liveCheckpointTimer = setInterval(() => {
+        if (shouldStop() || !tasks.length) return
+        try {
+          saveCheckpoint(snapshot('executing'))
+        } catch {
+          /* checkpoint write failures must not stop the run */
+        }
+      }, 1200)
+      if (typeof liveCheckpointTimer.unref === 'function') liveCheckpointTimer.unref()
+    }
+
     if (stopped) {
       finishStopped()
       return
@@ -1565,7 +1600,7 @@ export async function runProjectStream(request) {
       return run
     }
 
-    // worker 忙碌标记：执行阶段（含重试等待）视为忙；验收/等待依赖不算忙。
+    // worker 忙碌标记：执行阶段视为忙；验收/等待依赖不算忙。
     const holdWorker = (workerId) => {
       if (!workerId) return
       busyWorkers.set(workerId, (busyWorkers.get(workerId) || 0) + 1)
@@ -1578,24 +1613,28 @@ export async function runProjectStream(request) {
     }
     const isWorkerBusy = (workerId) => (busyWorkers.get(workerId) || 0) > 0
 
-    /** 当前空闲且未失败的 worker 优先；都忙（或没有）则由主管接管。 */
+    /** 空闲且未失败的 worker 优先（多个空闲时选任务最少的）；都忙（或没有）则由主管接管。 */
     const chooseReassignTarget = (fromWorker) => {
-      const idle = workerSeats.find((worker) => worker.id !== fromWorker.id
-        && !failedMembers.includes(worker.id)
-        && !isWorkerBusy(worker.id))
+      const pendingLoad = (worker) => tasks.filter((task) => task.workerId === worker.id
+        && !executedTasks.has(task.id)).length
+      const idle = workerSeats
+        .filter((worker) => worker.id !== fromWorker.id
+          && !failedMembers.includes(worker.id)
+          && !isWorkerBusy(worker.id))
+        .sort((left, right) => pendingLoad(left) - pendingLoad(right))[0]
       if (idle) return { to: idle, actor: 'supervisor' }
       return { to: lead, actor: 'lead' }
     }
 
-    const applyReassign = (task, fromWorker, { kind = 'retry', failure = null } = {}) => {
+    const applyReassign = (task, fromWorker, { kind = 'failed', failure = null } = {}) => {
       const { to, actor } = chooseReassignTarget(fromWorker)
       const attempt = (Number(task.attempts) || 0) + 1
-      const tail = actor === 'lead' ? '其他成员都在忙，由主管接管' : `改派给空闲成员 ${to.label}`
+      const tail = actor === 'lead' ? '没有空闲成员，由主管接管' : `改派给空闲成员 ${to.label}`
       const head = kind === 'pending'
         ? `原执行成员 ${fromWorker.label} 已失败`
         : kind === 'failed-member'
           ? `成员 ${fromWorker.label} 已失败`
-          : `成员 ${fromWorker.label} 重试后仍失败${failure && failure.errorKind ? `（${failure.errorKind}）` : ''}`
+          : `成员 ${fromWorker.label} 上游失败${failure && failure.errorKind ? `（${failure.errorKind}）` : ''}`
       const event = {
         type: 'task-reassign',
         taskId: task.id,
@@ -1617,10 +1656,12 @@ export async function runProjectStream(request) {
       task.workerModel = to.model || ''
       task.workerColor = to.color || ''
       task.takeover = actor === 'lead'
+      task.status = 'pending'
+      task.currentTool = ''
       if (actor === 'lead') {
-        task.handoffNote = `【接管说明】原执行成员 ${fromWorker.label} 上游失败（已重试仍失败），本任务改由主管接管执行；请直接完成本任务并给出可验收的结果。`
+        task.handoffNote = `【接管说明】原执行成员 ${fromWorker.label} 上游失败，本任务改由主管接管执行；请直接完成本任务并给出可验收的结果。`
       } else {
-        task.handoffNote = `【改派说明】原执行成员 ${fromWorker.label} 上游失败（已重试仍失败），本任务改派给你；请直接完成本任务并给出可验收的结果。`
+        task.handoffNote = `【改派说明】原执行成员 ${fromWorker.label} 上游失败，本任务改派给你；请直接完成本任务并给出可验收的结果。`
       }
       return event
     }
@@ -1631,34 +1672,17 @@ export async function runProjectStream(request) {
         && task.workerId === failedWorker.id
         && !startedTasks.has(task.id)
         && !executedTasks.has(task.id))
-      applyReassign(currentTask, failedWorker, { kind: workerAlreadyFailed ? 'failed-member' : 'retry', failure })
+      applyReassign(currentTask, failedWorker, { kind: workerAlreadyFailed ? 'failed-member' : 'failed', failure })
       for (const task of pending) applyReassign(task, failedWorker, { kind: 'pending' })
     }
 
-    const sleepOrStop = (ms) => new Promise((resolve) => {
-      if (shouldStop()) return resolve(false)
-      let settled = false
-      let timer = null
-      const finish = (value) => {
-        if (settled) return
-        settled = true
-        if (timer) clearTimeout(timer)
-        runAbort.signal.removeEventListener('abort', onAbort)
-        resolve(value)
-      }
-      const onAbort = () => finish(false)
-      timer = setTimeout(() => finish(!shouldStop()), Math.max(0, ms))
-      runAbort.signal.addEventListener('abort', onAbort, { once: true })
-    })
-
     /**
-     * 执行一个任务（含容错）：同 worker 重试一次 → 仍失败则 member-failed →
-     * 改派空闲 worker / 主管接管；成功时把结果写入 resultsByTask 并返回。
-     * 停止、主管致命失败或两成员失败时返回 null（由调用方收尾）。
+     * 执行一个任务（含容错）：上游失败立即标记 member-failed，并改派给空闲的
+     * 未失败 worker；没有空闲 worker 时由主管接管。成功时把结果写入 resultsByTask
+     * 并返回；停止或主管失败时返回 null（由调用方收尾）。
      */
     const executeTask = async (task) => {
       let heldWorkerId = null
-      let retryNext = false
       let handoffNote = task.handoffNote || ''
       const setHold = (workerId) => {
         if (heldWorkerId === workerId) return
@@ -1670,12 +1694,11 @@ export async function runProjectStream(request) {
         while (!shouldStop()) {
           const worker = seatsById.get(task.workerId) || lead
           const isLead = worker.id === lead.id
-          // 兜底：本任务被分给了一个已被判定失败的成员（如重试等待期间它在别的任务上失败）。
+          // 兜底：本任务被分给了一个已被判定失败的成员（如等待依赖期间它在别的任务上失败）。
           if (!isLead && failedMembers.includes(worker.id)) {
             applyReassign(task, worker, { kind: 'failed-member' })
             setHold(task.workerId)
             handoffNote = task.handoffNote || ''
-            retryNext = false
             continue
           }
           const release = await acquireExecution()
@@ -1699,13 +1722,11 @@ export async function runProjectStream(request) {
               harness,
               workspace,
               signal: runAbort.signal,
-              retry: retryNext,
               handoffNote,
             })
           } finally {
             release()
           }
-          retryNext = false
           handoffNote = ''
           task.handoffNote = ''
           // 成功：记录结果；下游依赖在 runFlow 里立即放行（不等验收）。
@@ -1714,7 +1735,7 @@ export async function runProjectStream(request) {
             return result
           }
           // 用户停止，或别处触发的中止：只保存结果，不当作成员失败。
-          if (stopped || fatalFailure || memberAbortFailure) {
+          if (stopped || fatalFailure) {
             if (result) resultsByTask.set(task.id, result)
             return null
           }
@@ -1726,38 +1747,7 @@ export async function runProjectStream(request) {
           }
           const workerFailure = makeFailure({ result, phase: 'task', seat: worker, task })
           const workerAlreadyFailed = failedMembers.includes(worker.id)
-          // 同 worker 等 retryDelayMs 重试一次（每个任务在每个 worker 上只重试一次）。
-          if (!workerAlreadyFailed && !(Array.isArray(task.retriedWorkers) && task.retriedWorkers.includes(worker.id))) {
-            if (!Array.isArray(task.retriedWorkers)) task.retriedWorkers = []
-            task.retriedWorkers.push(worker.id)
-            emit({
-              type: 'task-retry',
-              taskId: task.id,
-              workerId: worker.id,
-              workerLabel: worker.label,
-              attempt: task.attempts + 1,
-              delayMs: retryDelayMs,
-              error: workerFailure.error,
-              errorKind: workerFailure.errorKind,
-            })
-            retryRecords.push({
-              taskId: task.id,
-              workerId: worker.id,
-              workerLabel: worker.label,
-              attempt: task.attempts + 1,
-              delayMs: retryDelayMs,
-              error: workerFailure.error,
-              errorKind: workerFailure.errorKind,
-            })
-            const waited = await sleepOrStop(retryDelayMs)
-            if (!waited) {
-              if (result) resultsByTask.set(task.id, result)
-              return null
-            }
-            retryNext = true
-            continue
-          }
-          // 重试后仍失败（或该成员已在别的任务上失败）：记录 member-failed（成员去重）。
+          // 上游失败立即记录 member-failed（成员去重）；不再等待/重试。
           if (!workerAlreadyFailed) {
             failedMembers.push(worker.id)
             memberFailures.push(workerFailure)
@@ -1773,15 +1763,9 @@ export async function runProjectStream(request) {
             })
           }
           if (result) resultsByTask.set(task.id, result)
-          if (failedMembers.length >= maxFailedMembers) {
-            memberAbortFailure = workerFailure
-            abortRun()
-            return null
-          }
           reassignAfterFailure(worker, task, workerFailure, workerAlreadyFailed)
           setHold(task.workerId)
           handoffNote = task.handoffNote || ''
-          retryNext = false
         }
         return null
       } finally {
@@ -1793,22 +1777,34 @@ export async function runProjectStream(request) {
     const verifyTask = async (task) => {
       while (!shouldStop()) {
         const round = (Number(task.verifyRound) || 0) + 1
-        const verification = await withVerifyLock(async () => {
+        const verifyOnce = (withTools, announce) => withVerifyLock(async () => {
           if (shouldStop()) return null
           task.verifyRound = round
-          emit({ type: 'verify-start', round, taskId: task.id })
-          return verifyWithLead(lead, withSkills(cards[lead.id], []), {
+          task.verifying = true
+          if (announce) emit({ type: 'verify-start', round, taskId: task.id })
+          const verification = await verifyWithLead(lead, withSkills(cards[lead.id], []), {
             question,
             tasks: [task],
             results: [resultsByTask.get(task.id)],
             fetchImpl: request.fetchImpl,
             timeoutMs: request.timeoutMs,
-            harness,
+            harness: withTools ? harness : null,
             emit,
             workspace,
             signal: runAbort.signal,
           })
+          task.verifying = false
+          return verification
         })
+        let verification = await verifyOnce(true, true)
+        // 主管验收时若模型把工具调用以 DSML 文本返回（协议不支持结构化
+        // tool_calls），自动去掉 Harness 工具再验一次，避免整轮因此中止。
+        if (verification && verification.ok !== true
+          && verification.errorKind === 'protocol'
+          && harness && !shouldStop()) {
+          if (verification.usage) verifyUsage.push(verification.usage)
+          verification = await verifyOnce(false, false)
+        }
         if (!verification) return
         verifyRounds += 1
         if (verification.usage) verifyUsage.push(verification.usage)
@@ -1822,7 +1818,7 @@ export async function runProjectStream(request) {
         task.verdict = {
           taskId: task.id,
           pass: parsed.pass !== false,
-          feedback: parsed.feedback || '',
+          feedback: clip(parsed.feedback || '', 1200),
         }
         emit({
           type: 'verify-done',
@@ -1840,7 +1836,7 @@ export async function runProjectStream(request) {
         task.feedback = task.verdict.feedback || '按验收标准重做。'
         emit({ type: 'task-rework', taskId: task.id, feedback: task.feedback, round: task.reworks })
         saveCheckpoint(snapshot('executing'))
-        // 立即返工（同样走重试/改派/主管接管容错），通过后马上重新验收。
+        // 立即返工（失败同样走改派/主管接管容错），通过后马上重新验收。
         const reworked = await executeTask(task)
         if (!reworked || shouldStop()) return
       }
@@ -1886,7 +1882,7 @@ export async function runProjectStream(request) {
       finishStopped()
       return
     }
-    if (fatalFailure || memberAbortFailure) {
+    if (fatalFailure) {
       finishAborted()
       return
     }
@@ -1915,6 +1911,7 @@ export async function runProjectStream(request) {
 
     emit({ type: 'all-done', mode: 'project', stopped: false })
   } finally {
+    if (liveCheckpointTimer) clearInterval(liveCheckpointTimer)
     if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort)
   }
 }

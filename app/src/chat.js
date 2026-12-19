@@ -193,7 +193,54 @@ function abortedResultText() {
 }
 
 export const RAW_TOOL_MARKUP_ERROR =
-  '模型返回了未结构化的工具调用标记（DSML），当前接口/模型不支持本次工具调用；已中止，原始标记已隐藏。请更换支持结构化工具调用的模型，或关闭工具后重试。'
+  '模型在工具轮次用尽/工具可用性切换时返回了内部 DSML 工具调用标记；已中止并隐藏原始标记。请重试；若反复出现请更换模型或关闭工具。'
+
+/** DeepSeek's thinking mode expects the prior reasoning_content back on assistant tool-call turns. */
+export function isDeepSeekOfficial(provider) {
+  const endpoint = String((provider && provider.endpoint) || '')
+  try {
+    return /(^|\.)api\.deepseek\.com$/i.test(new URL(endpoint).hostname)
+  } catch {
+    return /api\.deepseek\.com/i.test(endpoint)
+  }
+}
+
+/**
+ * Build the final, tool-free request after the tool-round budget is spent.
+ *
+ * Never send assistant tool_calls/tool history without a tools array: DeepSeek
+ * V4 (deepseek-flash) treats that combination as "tool calling requested but
+ * unavailable" and leaks its internal DSML markup into message.content. We
+ * instead replay the original messages plus a user-side summary of tool
+ * results, with no tool history, so any provider can answer normally.
+ */
+export function buildToolFinalizeMessages(initialMessages, toolLog) {
+  const base = Array.isArray(initialMessages) ? initialMessages.map((message) => ({ ...message })) : []
+  const entries = Array.isArray(toolLog) ? toolLog.filter(Boolean) : []
+  const maxEntry = 1400
+  const maxTotal = 10_000
+  const selected = []
+  let used = 0
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]
+    const text = String(entry.text || '').trim()
+    if (!text) continue
+    const clipped = text.length > maxEntry ? `${text.slice(0, maxEntry)}…` : text
+    const block = `[${entry.name || '工具'}${entry.isError ? ' · 失败' : ''}]\n${clipped}`
+    if (used + block.length > maxTotal && selected.length) break
+    selected.push(block)
+    used += block.length
+    if (used >= maxTotal) break
+  }
+  selected.reverse()
+  const notice = [
+    '【工具调用轮次已用尽】',
+    `本次回复已执行 ${entries.length} 次工具调用；下面只保留最近的工具结果摘要（可能截断）。`,
+    '请直接基于这些结果完成上面的原始请求并给出最终回答；不要再调用工具，也不要输出工具调用标记。',
+    selected.length ? `\n工具结果摘要：\n${selected.join('\n\n')}` : '',
+  ].join('\n')
+  return [...base, { role: 'user', content: notice }]
+}
 
 /**
  * One seat call. Without `tools`, this is exactly one provider request. With
@@ -249,6 +296,8 @@ export async function callProvider(provider, options) {
   const onToolEnd = typeof options.onToolEnd === 'function' ? options.onToolEnd : () => {}
   const onReasoning = typeof options.onReasoning === 'function' ? options.onReasoning : () => {}
   const messages = Array.isArray(options.messages) ? options.messages.slice() : []
+  const initialMessages = messages.map((message) => ({ ...message }))
+  const toolLog = []
   let mergedUsage = null
   /** @type {{input:number,output:number,total:number,cacheRead:number}|null} */
   let lastUsage = null
@@ -314,6 +363,8 @@ export async function callProvider(provider, options) {
       return fail(abortedResultText(), { apiError: false, errorKind: 'aborted', aborted: true })
     }
     const useTools = maxToolRounds > 0 && !toolFallback && iteration < maxToolRounds
+    const finalizing = maxToolRounds > 0 && !toolFallback && iteration >= maxToolRounds && toolLog.length > 0
+    const requestMessages = finalizing ? buildToolFinalizeMessages(initialMessages, toolLog) : messages
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     const onExternalAbort = () => controller.abort()
@@ -327,7 +378,7 @@ export async function callProvider(provider, options) {
     let parsed = null
     try {
       lastRequest = {
-        messages: messages.map((message) => ({ ...message })),
+        messages: requestMessages.map((message) => ({ ...message })),
         tools: useTools ? toolDefinitions : [],
       }
       const response = await doFetch(provider.endpoint, {
@@ -338,7 +389,7 @@ export async function callProvider(provider, options) {
         },
         body: JSON.stringify({
           model: provider.model,
-          messages,
+          messages: requestMessages,
           stream: false,
           ...(useTools ? { tools: toolDefinitions, tool_choice: 'auto' } : {}),
         }),
@@ -426,6 +477,7 @@ export async function callProvider(provider, options) {
       messages.push({
         role: 'assistant',
         content: preToolContent,
+        ...(isDeepSeekOfficial(provider) && hopReasoning ? { reasoning_content: hopReasoning } : {}),
         tool_calls: normalizedCalls.map((call) => ({
           id: call.id,
           type: 'function',
@@ -434,11 +486,13 @@ export async function callProvider(provider, options) {
       })
       for (const [index, call] of normalizedCalls.entries()) {
         const result = await runTool(call, index)
+        const toolText = String((result && result.text) || (result && result.isError ? '工具调用失败' : '（工具没有返回文本）'))
+        toolLog.push({ name: call.name, isError: Boolean(result && result.isError), text: toolText })
         messages.push({
           role: 'tool',
           tool_call_id: call.id,
           name: call.name,
-          content: String((result && result.text) || (result && result.isError ? '工具调用失败' : '（工具没有返回文本）')).slice(0, 16_000),
+          content: toolText.slice(0, 16_000),
         })
       }
       iteration += 1

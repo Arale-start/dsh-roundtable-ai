@@ -1,6 +1,6 @@
-// Standalone dev shell for the round table: a plain HTTP server that serves one
-// static page and the JSON routes the page needs, so the future DSH plugin can
-// be a thin wrapper around exactly this code.
+// Loopback API backend for the native round-table panel: it serves the JSON /
+// SSE routes the panel needs plus the static assets and shared client modules.
+// There is no standalone web page anymore; the DSH plugin proxies these routes.
 //
 //   GET  /api/status              seats + limits (keys never leave the machine)
 //   POST /api/providers/add       {label, endpoint, model, key?}
@@ -11,6 +11,7 @@
 //   POST /api/ask                 {rounds?, question?, images?, targets?, mode?}
 //   POST /api/ask/stream          同 /api/ask，但用 SSE 边生成边推
 //   POST /api/runs/abort          {runId} → 用户停止进行中的一次流式生成
+//   GET  /api/runs/status?runId=  → 检查一次运行是否仍在进行，并返回检查点
 //   POST /api/title               {targetId?, question, answer?} → 模型生成的会话标题
 
 import { createServer } from 'node:http'
@@ -314,6 +315,21 @@ export function createApp(options = {}) {
         }
       }
       return sendJson(res, 200, { ok: true, stopped: true, runId })
+    }
+
+    if (pathname === '/api/runs/status') {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        return sendJson(res, 405, { ok: false, error: 'method not allowed' })
+      }
+      const url = new URL(req.url || '/', 'http://localhost')
+      const runId = String(url.searchParams.get('runId') || '').trim()
+      if (!runId) return sendJson(res, 400, { ok: false, error: '缺少 runId' })
+      return sendJson(res, 200, {
+        ok: true,
+        runId,
+        active: activeRuns.has(runId),
+        checkpoint: readRun(runId),
+      })
     }
 
     if (pathname === '/api/ask/stream') {

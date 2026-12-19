@@ -3534,6 +3534,20 @@ export default `
   border-color: color-mix(in srgb, var(--error) 35%, var(--border));
 }
 
+.rtn-thinking-activity {
+  margin: -2px 12px 8px 37px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rtn-thinking-item.active .rtn-thinking-activity {
+  color: color-mix(in srgb, var(--accent) 72%, var(--text));
+}
+
 .rtn-thinking-item-head {
   display: flex;
   align-items: center;
@@ -3884,23 +3898,25 @@ export default `
 .rtn-artifact-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  justify-content: center;
+  gap: 0;
+  width: 32px;
   height: 32px;
-  padding: 0 12px;
-  border: 1px solid var(--rtn-border);
-  border-radius: 999px;
-  background: var(--rtn-layer);
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
   color: var(--rtn-muted);
   font: inherit;
   font-size: 11.5px;
   cursor: pointer;
-  box-shadow: 0 3px 12px color-mix(in srgb, var(--rtn-text) 7%, transparent);
   transition: color 0.16s ease, border-color 0.16s ease, background 0.16s ease;
 }
 
 .rtn-artifact-btn:hover {
   color: var(--rtn-text);
-  border-color: color-mix(in srgb, var(--rtn-brand) 30%, var(--rtn-border));
+  background: color-mix(in srgb, var(--rtn-text) 5%, transparent);
+  border-color: var(--rtn-border);
 }
 
 .rtn-artifact-btn.active {
@@ -3910,8 +3926,8 @@ export default `
 }
 
 .rtn-artifact-btn-icon {
-  width: 15px;
-  height: 15px;
+  width: 16px;
+  height: 16px;
 }
 
 .rtn-artifact-backdrop {
@@ -5325,6 +5341,523 @@ export default `
   .rtn-round-meta {
     flex-wrap: wrap;
     row-gap: 2px;
+  }
+}
+
+/* The legacy .card rule uses a 280px flex-basis for horizontal card rows.
+   A debate host card is a direct child of the column .round; left as-is,
+   that basis becomes a 280px tall blank box before the host has written a word. */
+.rtn-chat-inner .round > .card.host-summary {
+  flex: 0 0 auto;
+  min-height: 0;
+}
+
+.rtn-host-pending {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  align-self: flex-start;
+  padding: 4px 2px;
+  color: var(--rtn-muted);
+  font-size: 12px;
+}
+
+.rtn-host-pending .dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--rtn-brand);
+  animation: rtn-dot-pulse 1.15s ease-in-out infinite;
+}
+
+/* Drag-and-drop overlay: files/images dropped anywhere inside the native panel. */
+.rtn-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 450;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: color-mix(in srgb, var(--rtn-bg) 68%, transparent);
+  backdrop-filter: blur(2px);
+  pointer-events: none;
+  animation: rtn-artifact-fade 0.14s ease both;
+}
+
+.rtn-drop-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-width: 360px;
+  padding: 22px 30px;
+  border: 1.5px dashed color-mix(in srgb, var(--rtn-brand) 58%, var(--rtn-border));
+  border-radius: 18px;
+  background: var(--rtn-layer);
+  box-shadow: 0 18px 48px -24px color-mix(in srgb, var(--rtn-text) 42%, transparent);
+  color: var(--rtn-text);
+  text-align: center;
+}
+
+.rtn-drop-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--rtn-brand) 11%, transparent);
+  color: var(--rtn-brand);
+  font-size: 24px;
+  font-weight: 300;
+  line-height: 1;
+}
+
+.rtn-drop-card strong {
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.rtn-drop-card span {
+  color: var(--rtn-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+/* Composer image attachments: a real thumbnail, click-to-zoom, close on the corner. */
+.rtn-app .attachments {
+  align-items: flex-start;
+  gap: 10px 12px;
+  padding: 2px 2px 4px;
+}
+
+.rtn-app .attachments .attachment-image {
+  position: relative;
+  flex: none;
+  width: 92px;
+  height: 70px;
+  max-width: none;
+  padding: 0;
+  border: 0;
+  border-radius: 13px;
+  background: transparent;
+  overflow: visible;
+}
+
+.rtn-app .attachment-image-open {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 1px solid color-mix(in srgb, var(--rtn-border-strong) 70%, transparent);
+  border-radius: 13px;
+  background: var(--rtn-layer-2);
+  cursor: zoom-in;
+  overflow: hidden;
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--rtn-text) 9%, transparent);
+}
+
+.rtn-app .attachment-image-open:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--rtn-brand) 65%, transparent);
+  outline-offset: 2px;
+}
+
+.rtn-app .attachment-image .attachment-thumb {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  border-radius: 12px;
+  object-fit: cover;
+}
+
+.rtn-app .attachment-image .attachment-image-close {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1.5px solid var(--rtn-layer);
+  border-radius: 50%;
+  background: #1f2329;
+  color: #fff;
+  font-size: 14px;
+  line-height: 1;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22);
+  opacity: 0;
+  pointer-events: none;
+  transform: scale(0.88);
+  transition: opacity 0.14s ease, transform 0.14s ease, background 0.14s ease;
+}
+
+.rtn-app .attachment-image:hover .attachment-image-close,
+.rtn-app .attachment-image:focus-within .attachment-image-close {
+  opacity: 1;
+  pointer-events: auto;
+  transform: scale(1);
+}
+
+.rtn-app .attachment-image .attachment-image-close:hover {
+  background: var(--rtn-error);
+  color: #fff;
+}
+
+@media (hover: none) {
+  .rtn-app .attachment-image .attachment-image-close {
+    opacity: 1;
+    pointer-events: auto;
+    transform: none;
+  }
+}
+
+.rtn-image-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 1600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 42px;
+  background: rgba(15, 17, 21, 0.74);
+  backdrop-filter: blur(4px);
+  cursor: zoom-out;
+}
+
+.rtn-image-lightbox-img {
+  display: block;
+  max-width: min(94vw, 1400px);
+  max-height: 86vh;
+  border-radius: 14px;
+  background: #fff;
+  box-shadow: 0 28px 80px rgba(0, 0, 0, 0.42);
+  cursor: default;
+}
+
+.rtn-image-lightbox-close {
+  position: absolute;
+  top: 18px;
+  right: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 50%;
+  background: rgba(22, 24, 29, 0.78);
+  color: #fff;
+  font-size: 25px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.rtn-image-lightbox-close:hover {
+  background: var(--rtn-error);
+  border-color: transparent;
+}
+
+.rtn-image-lightbox-name {
+  position: absolute;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  max-width: min(78vw, 760px);
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(22, 24, 29, 0.7);
+  color: rgba(255, 255, 255, 0.92);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Deliverable cards shown under a final answer (click opens the preview sidebar). */
+.rtn-app .rtn-deliverables {
+  width: 100%;
+  max-width: 860px;
+  margin: 12px auto 0;
+  padding: 12px 14px 14px;
+  border: 1px solid color-mix(in srgb, var(--rtn-border) 80%, transparent);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--rtn-layer) 80%, var(--rtn-bg));
+}
+
+/* Do not force the final answer card to the legacy 280px flex basis; the
+   deliverable cards should sit directly under the answer text. */
+.rtn-chat-inner .round > .card.project-final {
+  flex: 0 0 auto;
+}
+
+.rtn-deliverables-head {
+  margin-bottom: 9px;
+  color: var(--rtn-muted);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+}
+
+.rtn-deliverables-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 8px;
+}
+
+.rtn-file-card {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+  border: 1px solid color-mix(in srgb, var(--rtn-border) 82%, transparent);
+  border-radius: 11px;
+  background: var(--rtn-layer);
+  overflow: hidden;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
+}
+
+.rtn-file-card:hover {
+  border-color: color-mix(in srgb, var(--rtn-brand) 38%, var(--rtn-border));
+  box-shadow: 0 6px 18px -12px color-mix(in srgb, var(--rtn-text) 45%, transparent);
+  transform: translateY(-1px);
+}
+
+.rtn-file-card-main {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1;
+  padding: 9px 10px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rtn-file-card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--rtn-brand) 10%, transparent);
+  color: var(--rtn-brand);
+}
+
+.rtn-file-card-glyph {
+  width: 18px;
+  height: 18px;
+}
+
+.rtn-file-card-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rtn-file-card-text strong {
+  overflow: hidden;
+  color: var(--rtn-text);
+  font-size: 12px;
+  font-weight: 650;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rtn-file-card-text small {
+  color: var(--rtn-muted);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+}
+
+.rtn-file-card-reveal {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 36px;
+  padding: 0;
+  border: 0;
+  border-left: 1px solid color-mix(in srgb, var(--rtn-border) 70%, transparent);
+  background: transparent;
+  color: var(--rtn-muted);
+  cursor: pointer;
+  transition: color 0.14s ease, background 0.14s ease;
+}
+
+.rtn-file-card-reveal:hover {
+  background: color-mix(in srgb, var(--rtn-brand) 8%, transparent);
+  color: var(--rtn-brand);
+}
+
+.rtn-file-card-reveal .rtn-artifact-glyph {
+  width: 16px;
+  height: 16px;
+}
+
+/* Session history rail: fixed-pitch marks like the native Harness turn rail.
+   One mark per round; hover previews prompt + response; click jumps to the turn. */
+.rtn-main {
+  position: relative;
+}
+
+.rtn-main.rtn-has-history .rtn-chat {
+  padding-left: 58px;
+}
+
+.rtn-history-rail {
+  position: absolute;
+  top: 50%;
+  left: 12px;
+  z-index: 12;
+  width: 28px;
+  max-height: min(420px, calc(100% - 200px));
+  transform: translateY(-50%);
+  pointer-events: auto;
+}
+
+.rtn-history-scroller {
+  position: relative;
+  max-height: inherit;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  padding: 6px 0;
+}
+
+.rtn-history-scroller::-webkit-scrollbar {
+  display: none;
+}
+
+.rtn-history-item {
+  position: relative;
+  display: block;
+  width: 28px;
+  height: 10px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.rtn-history-item:focus-visible {
+  outline: none;
+}
+
+.rtn-history-item:focus-visible::after {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 20px;
+  border-radius: 8px;
+  outline: 1px solid var(--rtn-brand);
+  outline-offset: -1px;
+  content: '';
+}
+
+.rtn-history-bar {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  display: block;
+  width: 20px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--rtn-border-strong);
+  transform: translateY(-50%) scaleX(0.6);
+  transform-origin: left center;
+  transition: transform 0.14s ease, background-color 0.14s ease;
+}
+
+.rtn-history-item:hover .rtn-history-bar,
+.rtn-history-item:focus-visible .rtn-history-bar {
+  background: var(--rtn-muted);
+  transform: translateY(-50%) scaleX(0.9);
+}
+
+.rtn-history-item.active .rtn-history-bar {
+  background: var(--rtn-text);
+  transform: translateY(-50%) scaleX(1);
+}
+
+.rtn-history-pop {
+  position: absolute;
+  top: clamp(0px, calc(var(--history-preview-top, 50%) - 50px), calc(100% - 100px));
+  left: calc(100% + 10px);
+  box-sizing: border-box;
+  width: 300px;
+  max-height: 100px;
+  overflow: hidden;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--rtn-layer);
+  box-shadow: 0 16px 42px -18px color-mix(in srgb, var(--rtn-text) 48%, transparent);
+  pointer-events: none;
+  animation: rtn-history-preview-in 0.12s ease-out;
+  transition: top 0.14s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.rtn-history-q,
+.rtn-history-a {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+}
+
+.rtn-history-q {
+  color: var(--rtn-text);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  -webkit-line-clamp: 1;
+}
+
+.rtn-history-a {
+  margin-top: 4px;
+  color: var(--rtn-muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+  -webkit-line-clamp: 3;
+}
+
+@keyframes rtn-history-preview-in {
+  from {
+    opacity: 0;
+    transform: translateX(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@media (max-width: 1024px) {
+  .rtn-history-rail {
+    display: none;
+  }
+
+  .rtn-main.rtn-has-history .rtn-chat {
+    padding-left: 20px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rtn-history-bar,
+  .rtn-history-pop {
+    transition: none;
+    animation: none;
   }
 }
 `

@@ -43,6 +43,7 @@ import {
 import {
   basenameOf,
   collectSessionLinks,
+  extractLinks,
   fileExtensionOf,
   looksLikeDirectoryPath,
   parentDirectoryOf,
@@ -67,7 +68,14 @@ function baseOf(value) {
 
 function seconds(ms) {
   if (!ms && ms !== 0) return ''
-  return `${(ms / 1000).toFixed(1)}s`
+  const total = Math.max(0, Number(ms) || 0)
+  if (total < 60_000) return `${(total / 1000).toFixed(1)}s`
+  const totalSeconds = Math.floor(total / 1000)
+  const secondsPart = totalSeconds % 60
+  const minutes = Math.floor(totalSeconds / 60)
+  if (minutes < 60) return `${minutes}分${secondsPart}秒`
+  const hours = Math.floor(minutes / 60)
+  return `${hours}时${minutes % 60}分${secondsPart}秒`
 }
 
 const MAX_IMAGES = 6
@@ -313,7 +321,11 @@ export function createNativeApp(React, options = {}) {
     return list.length ? list[list.length - 1] : null
   }
 
-  function planRollingSummary(project) {
+  function planRollingSummary(project, tasks = []) {
+    if (Array.isArray(tasks) && tasks.length) {
+      const titles = tasks.map((task) => task && task.title).filter(Boolean).slice(0, 3)
+      if (titles.length) return `拆解：${titles.join(' / ')}`
+    }
     const titles = planTitlesOf(project && project.planText)
     if (titles.length) return `拆解：${titles.join(' / ')}`
     const reasoning = lastLineOf(project && project.planReasoning, 130)
@@ -326,8 +338,11 @@ export function createNativeApp(React, options = {}) {
   function projectLatestActivity(project) {
     if (!project) return null
     if (project.direct) return { kind: 'think', text: '主管正在直接回答' }
-    if (project.phase === 'planning' || (!Array.isArray(project.tasks) || !project.tasks.length)) {
-      if (project.phase === 'planning') return { kind: 'think', text: planRollingSummary(project) }
+    const tasks = Array.isArray(project.tasks) ? project.tasks : []
+    // Once tasks exist the plan is done; never keep saying "主管正在拆解"
+    // just because a refetch lost the transient phase field.
+    if (project.phase === 'planning' && !tasks.length) {
+      return { kind: 'think', text: planRollingSummary(project, tasks) }
     }
     if (project.phase === 'synthesizing') {
       const step = latestStepOf(project.synthesisSteps)
@@ -341,23 +356,20 @@ export function createNativeApp(React, options = {}) {
         ? { kind: step.kind || 'tool', text: step.summary || step.name || '主管正在验收' }
         : { kind: 'think', text: '主管正在验收' }
     }
-    for (const task of (Array.isArray(project.tasks) ? project.tasks : [])) {
+    for (const task of tasks) {
       if (task.status === 'running') {
         const step = latestStepOf(task.steps)
         if (step) return { kind: step.kind || 'tool', text: step.summary || step.name || '' }
         if (task.reasoning) return { kind: 'think', text: lastLineOf(task.reasoning, 120) }
       }
     }
-    for (const task of (Array.isArray(project.tasks) ? project.tasks : [])) {
-      if (task.status === 'pending' && task.retry) {
-        return { kind: 'think', text: `${task.workerLabel || '成员'} ${retryDelayText(task.retry)}` }
-      }
-      if (task.status === 'pending' && task.reassign) {
-        return { kind: 'think', text: `${taskReassignLabel(task)}：${task.workerLabel || '成员'} 等待执行` }
-      }
+    for (const task of tasks) {
+      if (task.status !== 'pending') continue
+      const waiting = taskWaitingReason(task, tasks)
+      if (waiting) return { kind: 'think', text: `${task.workerLabel || '成员'} ${waiting}` }
     }
-    for (let index = (project.tasks || []).length - 1; index >= 0; index -= 1) {
-      const task = project.tasks[index]
+    for (let index = tasks.length - 1; index >= 0; index -= 1) {
+      const task = tasks[index]
       const step = latestStepOf(task.steps)
       if (step) return { kind: step.kind || 'tool', text: step.summary || step.name || '' }
     }
@@ -380,10 +392,27 @@ export function createNativeApp(React, options = {}) {
     }
     const step = latestStepOf(task.steps)
     if (step) return `${TRACE_KIND_LABELS[step.kind || 'tool'] || '工具'} · ${step.summary || step.name || ''}`
+    if (task.currentTool) return `工具 · ${task.currentTool}`
     const reasoning = lastLineOf(task.reasoning, 120)
     if (reasoning) return reasoning
     if (task.status === 'pending') return task.feedback ? '等待返工' : '等待开始'
-    return shortTraceText(String(task.text || '').split(/\r?\n/).find(Boolean) || '', 110)
+    const lines = String(task.text || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+    return shortTraceText(lines[lines.length - 1] || '', 110)
+  }
+
+  /** Why a pending task has not started yet: dependency, rework, retry or reassignment. */
+  function taskWaitingReason(task, tasks) {
+    if (!task || task.status !== 'pending') return ''
+    if (task.retry) return `${retryDelayText(task.retry)}${task.retry.error ? ` · ${shortTraceText(task.retry.error, 60)}` : ''}`
+    if (task.reassign) return `${taskReassignLabel(task)}，等待 ${task.workerLabel || '新成员'} 执行`
+    if (task.feedback) return `等待返工${task.feedback ? ` · ${shortTraceText(task.feedback, 80)}` : ''}`
+    const pending = (Array.isArray(task.dependsOn) ? task.dependsOn : [])
+      .filter((id) => {
+        const dependency = (Array.isArray(tasks) ? tasks : []).find((item) => item.id === id)
+        return !dependency || (dependency.status !== 'done' && !(dependency.verdict && dependency.verdict.pass))
+      })
+    if (pending.length) return `等待 ${pending.join('、')} 完成`
+    return '准备执行'
   }
 
   function taskTraceStatus(task) {
@@ -402,12 +431,202 @@ export function createNativeApp(React, options = {}) {
     return task.ms ? seconds(task.ms) : '完成'
   }
 
-  /** Local wall-clock `HH:MM` used by the "完成于 / 已停止于 / 中止于" meta. */
+  /** Local wall-clock `HH:MM` used by the round end-time meta (no prefix). */
   function formatClock(value) {
     const time = Number(value)
     if (!Number.isFinite(time) || time <= 0) return ''
     const date = new Date(time)
     return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+  }
+
+  /**
+   * A round is live when its transient run marker is set, or when its persisted
+   * project phase still says it is executing (older records / after a reload).
+   * Keeping this independent of React's transient `busy` flag is what keeps the
+   * stop button and live timer available after the panel remounts mid-run.
+   */
+  function roundIsRunning(round) {
+    if (!round || typeof round !== 'object' || round.stopped) return false
+    if (round.running === true) return true
+    if (round.endedAt) return false
+    const project = round.project
+    if (project) {
+      if (project.gate) return false
+      if (project.final && project.final.status !== 'running') return false
+      return project.phase !== 'done' && project.phase !== 'awaiting_user'
+    }
+    return (Array.isArray(round.answers) && round.answers.some((answer) => answer && answer.pending))
+      || Boolean(round.host && round.host.pending)
+  }
+
+  /** Elapsed wall time: persisted duration for finished rounds, live for running. */
+  function elapsedOfRound(round, now = Date.now()) {
+    const base = Number(round && (round.elapsedMs ?? round.elapsed)) || 0
+    if (round && roundIsRunning(round)) {
+      const started = Number(round.runStartedAt) || Number(round.at) || now
+      return base + Math.max(0, now - started)
+    }
+    return Math.max(0, base)
+  }
+
+  /**
+   * Rehydrate a round from the server checkpoint after the SSE stream was lost
+   * (panel remount, page refresh). The checkpoint stores worker results in a
+   * separate map, so merge them back into the task objects the UI renders.
+   */
+  function applyCheckpointToRound(round, checkpoint, now = Date.now()) {
+    if (!round || !checkpoint || typeof checkpoint !== 'object') return false
+    const liveElapsed = elapsedOfRound(round, now)
+    const project = round.project || (round.project = {})
+    const results = checkpoint.results && typeof checkpoint.results === 'object' ? checkpoint.results : {}
+    if (Array.isArray(checkpoint.tasks) && checkpoint.tasks.length) {
+      project.tasks = checkpoint.tasks.map((task, index) => {
+        const item = task && typeof task === 'object' ? task : {}
+        const id = String(item.id || `t${index + 1}`)
+        const result = results[id] && typeof results[id] === 'object' ? results[id] : {}
+        const verdict = item.verdict && typeof item.verdict === 'object'
+          ? { pass: item.verdict.pass !== false, feedback: item.verdict.feedback || '' }
+          : null
+        return {
+          ...item,
+          id,
+          title: item.title || '',
+          brief: item.brief || '',
+          acceptance: item.acceptance || '',
+          deliverable: item.deliverable === 'file' ? 'file' : 'text',
+          format: item.format || '',
+          workerId: item.workerId || '',
+          workerLabel: item.workerLabel || '成员',
+          workerColor: item.workerColor || '',
+          workerModel: item.workerModel || '',
+          text: typeof result.text === 'string' ? result.text : '',
+          ok: result.ok !== false && (!verdict || verdict.pass !== false),
+          error: result.error || '',
+          errorKind: result.errorKind || '',
+          ms: Number(result.ms) || 0,
+          usage: result.usage || null,
+          status: result.ok === false ? 'error' : 'done',
+          attempts: Number(item.attempts) || 1,
+          startedAt: 0,
+          reworks: Number(item.reworks) || 0,
+          verifyRound: Number(item.verifyRound) || 0,
+          dependsOn: Array.isArray(item.dependsOn) ? item.dependsOn : [],
+          retry: null,
+          retryError: '',
+          retryErrorKind: '',
+          retrying: false,
+          reassign: null,
+          reassigning: false,
+          verifying: false,
+          verdict,
+          feedback: item.feedback || '',
+        }
+      })
+    }
+    project.leadId = checkpoint.leadId || project.leadId || ''
+    project.leadLabel = checkpoint.leadLabel || project.leadLabel || ''
+    project.leadModel = checkpoint.leadModel || project.leadModel || ''
+    project.planUsage = checkpoint.planUsage || project.planUsage || null
+    project.verifyUsage = Array.isArray(checkpoint.verifyUsage) ? checkpoint.verifyUsage : (project.verifyUsage || [])
+    project.verifyRounds = Number.isFinite(checkpoint.verifyRounds) ? checkpoint.verifyRounds : (project.verifyRounds || 0)
+    project.failedMembers = Array.isArray(checkpoint.failedMembers) ? checkpoint.failedMembers : (project.failedMembers || [])
+    project.failures = Array.isArray(checkpoint.failures) ? checkpoint.failures : (project.failures || [])
+    const final = checkpoint.final && typeof checkpoint.final === 'object' ? checkpoint.final : null
+    const gate = checkpoint.gate && typeof checkpoint.gate === 'object' ? checkpoint.gate : null
+    project.gate = null
+    project.stopped = checkpoint.stopped === true || Boolean(final && final.stopped === true)
+    if (gate && !final) {
+      project.gate = gate
+      project.phase = 'awaiting_user'
+      project.final = null
+    } else {
+      project.phase = 'done'
+      if (final) {
+        project.final = {
+          ...final,
+          status: 'done',
+          ok: final.ok !== false,
+          aborted: final.aborted === true,
+          stopped: final.stopped === true || project.stopped,
+        }
+        project.aborted = project.final.aborted === true
+      } else {
+        const stopped = checkpoint.status === 'stopped' || checkpoint.stopped === true
+        project.final = {
+          text: '',
+          ok: false,
+          error: stopped
+            ? '本轮已停止，未继续执行。'
+            : '页面刷新或连接中断，本轮未能完成；可以重新发送消息继续。',
+          aborted: !stopped,
+          stopped,
+          failure: null,
+          ms: 0,
+          usage: null,
+          context: null,
+          status: 'done',
+        }
+        project.aborted = !stopped
+        project.stopped = stopped
+      }
+    }
+    round.stopped = project.stopped === true
+    round.aborted = project.aborted === true
+    round.running = false
+    round.runStartedAt = 0
+    round.endedAt = now
+    round.elapsedMs = Math.max(liveElapsed, Number(round.elapsedMs) || 0)
+    return true
+  }
+
+  /**
+   * Apply a live checkpoint while the server run is still active. Unlike
+   * applyCheckpointToRound this keeps the round live and only refreshes task
+   * progress, so a remount does not freeze every task at "等待".
+   */
+  function applyLiveCheckpointToRound(round, checkpoint) {
+    if (!round || !checkpoint || typeof checkpoint !== 'object' || !round.project) return false
+    const project = round.project
+    const liveTasks = Array.isArray(checkpoint.tasks) ? checkpoint.tasks : []
+    if (!liveTasks.length) return false
+    const byId = new Map(liveTasks.map((task) => [String(task && task.id || ''), task]))
+    let changed = false
+    const existing = Array.isArray(project.tasks) ? project.tasks : []
+    project.tasks = existing.map((task, index) => {
+      const current = byId.get(String(task && task.id || '')) || liveTasks[index]
+      if (!current) return task
+      const next = { ...task }
+      const assign = (key, value) => {
+        if (value === undefined) return
+        if (next[key] !== value) {
+          next[key] = value
+          changed = true
+        }
+      }
+      if (typeof current.status === 'string' && current.status) assign('status', current.status)
+      if (typeof current.text === 'string') assign('text', current.text)
+      if (typeof current.currentTool === 'string') assign('currentTool', current.currentTool)
+      if (typeof current.reasoning === 'string') assign('reasoning', current.reasoning)
+      if (typeof current.workerLabel === 'string' && current.workerLabel) assign('workerLabel', current.workerLabel)
+      if (typeof current.workerId === 'string' && current.workerId) assign('workerId', current.workerId)
+      if (typeof current.workerColor === 'string' && current.workerColor) assign('workerColor', current.workerColor)
+      if (typeof current.workerModel === 'string' && current.workerModel) assign('workerModel', current.workerModel)
+      if (Number.isFinite(current.attempts)) assign('attempts', current.attempts)
+      if (current.verdict) assign('verdict', current.verdict)
+      if (typeof current.feedback === 'string') assign('feedback', current.feedback)
+      if (typeof current.verifying === 'boolean') assign('verifying', current.verifying)
+      if ((!Array.isArray(next.steps) || !next.steps.length) && next.currentTool) {
+        next.steps = [{
+          kind: 'tool',
+          name: '',
+          summary: next.currentTool,
+          status: next.status === 'running' ? 'running' : 'done',
+        }]
+        changed = true
+      }
+      return next
+    })
+    return changed
   }
 
   /** "5s 后重试" for a `task-retry` payload; short delays stay in ms. */
@@ -1040,10 +1259,16 @@ export function createNativeApp(React, options = {}) {
       }
       const url = token.kind === 'url' ? token.target : ''
       const isCode = token.source === 'code'
-      const content = isCode ? h('code', null, token.label || token.target) : (token.label || token.target)
+      const rawLabel = token.label || token.target
+      const fileLabel = token.kind === 'file' && /[\\/]/u.test(rawLabel)
+        ? basenameOf(rawLabel.replace(/[\\/]+$/u, '')) || rawLabel
+        : rawLabel
+      const content = token.kind === 'file'
+        ? fileLabel
+        : (isCode ? h('code', null, rawLabel) : rawLabel)
       nodes.push(h('a', {
         key,
-        className: `rtn-link${isCode ? ' rtn-link-code' : ''}${url ? ' is-url' : ' is-file'}`,
+        className: `rtn-link${isCode && token.kind !== 'file' ? ' rtn-link-code' : ''}${url ? ' is-url' : ' is-file'}`,
         href: url || '#',
         target: url ? '_blank' : undefined,
         rel: url ? 'noopener noreferrer' : undefined,
@@ -4001,7 +4226,8 @@ export function createNativeApp(React, options = {}) {
     const tasks = Array.isArray(project.tasks) ? project.tasks : []
     if (!tasks.length) return '主管拆解中'
     const done = tasks.filter((task) => task.status === 'done' || task.status === 'error').length
-    return `执行中 ${done}/${tasks.length}`
+    const active = tasks.filter((task) => task.status === 'running').length
+    return `执行中 ${done}/${tasks.length}${active ? ` · ${active} 人执行中` : ''}`
   }
 
   function projectTraceEntries(project, options = {}) {
@@ -4379,6 +4605,10 @@ export function createNativeApp(React, options = {}) {
     const activeIdRef = useRef(activeId)
     const [input, setInput] = useState('')
     const [attachments, setAttachments] = useState([])
+    const [dragActive, setDragActive] = useState(false)
+    const [imagePreview, setImagePreview] = useState(null)
+    const [historyActive, setHistoryActive] = useState(-1)
+    const [historyHover, setHistoryHover] = useState(null)
     const [attachMenuOpen, setAttachMenuOpen] = useState(false)
     const [slashMenuOpen, setSlashMenuOpen] = useState(false)
     const [slashIndex, setSlashIndex] = useState(0)
@@ -4408,9 +4638,10 @@ export function createNativeApp(React, options = {}) {
     const [artifactTempOpen, setArtifactTempOpen] = useState(false)
     const [artifactLinksOpen, setArtifactLinksOpen] = useState(true)
     const [stopping, setStopping] = useState(false)
-    const [busy, setBusy] = useState(false)
+    const [clockNow, setClockNow] = useState(() => Date.now())
     const [error, setError] = useState('')
     const [stick, setStick] = useState(true)
+    const stickRef = useRef(true)
     const [usagePopup, setUsagePopup] = useState(null)
     const [usagePos, setUsagePos] = useState(null)
     const [approxTip, setApproxTip] = useState(null)
@@ -4418,12 +4649,16 @@ export function createNativeApp(React, options = {}) {
     const inputRef = useRef(null)
     const fileInputRef = useRef(null)
     const imageInputRef = useRef(null)
+    const dragDepthRef = useRef(0)
+    const historyRailRef = useRef(null)
+    const historyScrollerRef = useRef(null)
+    const appRef = useRef(null)
     const traceButtonRef = useRef(null)
     const usagePopoverRef = useRef(null)
     const taskFlushRef = useRef(0)
     const cardDeckIndexRef = useRef(0)
     const titleJobsRef = useRef(new Set())
-    const runRef = useRef(null)
+    const runsRef = useRef(new Map())
     const stopTimerRef = useRef(0)
     const copyTimerRef = useRef(0)
     const previewRequestRef = useRef(0)
@@ -4431,21 +4666,199 @@ export function createNativeApp(React, options = {}) {
     const artifactPreviewRef = useRef(null)
     artifactPreviewRef.current = artifactPreview
 
+    // Keep the live elapsed timer ticking while any round is still running,
+    // including a round rehydrated from storage after a remount.
+    const liveAny = sessions.some((item) => (item.rounds || []).some(roundIsRunning))
+    useEffect(() => {
+      if (!liveAny) return undefined
+      setClockNow(Date.now())
+      const timer = setInterval(() => setClockNow(Date.now()), 250)
+      return () => clearInterval(timer)
+    }, [liveAny])
+
+    useEffect(() => {
+      if (!imagePreview) return undefined
+      const closeOnEscape = (event) => {
+        if (event.key !== 'Escape') return
+        event.preventDefault()
+        setImagePreview(null)
+      }
+      window.addEventListener('keydown', closeOnEscape)
+      return () => window.removeEventListener('keydown', closeOnEscape)
+    }, [imagePreview])
+
+    useEffect(() => {
+      setHistoryActive(-1)
+      setHistoryHover(null)
+    }, [activeId])
+
+    useEffect(() => {
+      const node = appRef.current
+      const collapseSmall = () => {
+        if (typeof window === 'undefined') return
+        if (window.innerWidth < 1024 || (node && node.clientWidth < 900)) setSidebarOpen(false)
+      }
+      collapseSmall()
+      const observer = typeof ResizeObserver === 'function' && node ? new ResizeObserver(collapseSmall) : null
+      if (observer && node) observer.observe(node)
+      window.addEventListener('resize', collapseSmall)
+      return () => {
+        if (observer) observer.disconnect()
+        window.removeEventListener('resize', collapseSmall)
+      }
+    }, [])
+
     const bump = useCallback((save = false) => {
       if (save) saveSessions(storage, sessionsRef.current)
       setSessions([...sessionsRef.current])
     }, [storage])
+
+    // A panel remount must not orphan a server-side run. Any round that was
+    // live when this mount started has no in-memory stream, so ask the backend
+    // whether it is still active and rehydrate from its checkpoint when done.
+    useEffect(() => {
+      const targets = []
+      for (const item of sessionsRef.current) {
+        for (const round of item.rounds || []) {
+          if (round.running === true && round.runId) targets.push(round)
+        }
+      }
+      if (!targets.length) return undefined
+      let cancelled = false
+      let timer = 0
+      const check = async () => {
+        let activeAny = false
+        for (const round of targets) {
+          if (cancelled) return
+          if (!round.running) continue
+          const run = [...runsRef.current.values()].find((item) => item.round === round)
+          if (run) continue
+          try {
+            const response = await fetch(`${apiBase}/api/runs/status?runId=${encodeURIComponent(round.runId)}`)
+            if (!response.ok) {
+              activeAny = true
+              continue
+            }
+            const data = await response.json()
+            if (!data || data.ok !== true) {
+              activeAny = true
+              continue
+            }
+            if (data.active) {
+              activeAny = true
+              if (data.checkpoint && applyLiveCheckpointToRound(round, data.checkpoint)) bump(true)
+              continue
+            }
+            let handled = false
+            if (data.checkpoint && typeof data.checkpoint === 'object') {
+              handled = applyCheckpointToRound(round, data.checkpoint, Date.now())
+            }
+            if (!handled) {
+              const now = Date.now()
+              const elapsed = elapsedOfRound(round, now)
+              round.running = false
+              round.runStartedAt = 0
+              round.endedAt = now
+              round.elapsedMs = elapsed
+              round.stopped = true
+              if (round.project && typeof round.project === 'object') {
+                round.project.stopped = true
+                round.project.phase = 'done'
+                round.project.final = {
+                  text: '',
+                  ok: false,
+                  error: '页面刷新或连接中断，本轮已停止。',
+                  aborted: true,
+                  stopped: true,
+                  failure: null,
+                  ms: 0,
+                  usage: null,
+                  context: null,
+                  status: 'done',
+                }
+              } else {
+                round.error = '页面刷新或连接中断，本轮已停止。'
+              }
+            }
+            bump(true)
+            setArtifactRefreshKey((value) => value + 1)
+          } catch {
+            activeAny = true
+          }
+        }
+        if (!cancelled && activeAny) timer = setTimeout(check, 1500)
+      }
+      check()
+      return () => {
+        cancelled = true
+        clearTimeout(timer)
+      }
+    }, [])
 
     const scrollBottom = () => {
       const node = chatRef.current
       if (node) node.scrollTop = node.scrollHeight
     }
     const scrollIfStick = () => {
-      if (stick) scrollBottom()
+      if (stickRef.current) scrollBottom()
+    }
+
+    const updateHistoryActive = (node) => {
+      if (!node) return
+      const rounds = [...node.querySelectorAll('[data-round-index]')]
+      if (!rounds.length) {
+        setHistoryActive(-1)
+        return
+      }
+      const anchor = node.getBoundingClientRect().top + Math.min(160, Math.max(60, node.clientHeight * 0.28))
+      let active = Number(rounds[0].dataset.roundIndex) || 0
+      for (const round of rounds) {
+        if (round.getBoundingClientRect().top <= anchor) active = Number(round.dataset.roundIndex) || 0
+        else break
+      }
+      setHistoryActive((current) => (current === active ? current : active))
+    }
+
+    const jumpToRound = (index) => {
+      const container = chatRef.current
+      if (!container) return
+      const target = container.querySelector(`[data-round-index="${index}"]`)
+      if (!target) return
+      const top = target.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop - 10
+      stickRef.current = false
+      setStick(false)
+      setHistoryActive(index)
+      container.scrollTo({ top: Math.max(0, top), behavior: 'smooth' })
+    }
+
+    const showHistoryHover = (index, node) => {
+      const rail = historyRailRef.current
+      if (!rail || !node) return
+      const railRect = rail.getBoundingClientRect()
+      const itemRect = node.getBoundingClientRect()
+      setHistoryHover({
+        index,
+        top: itemRect.top + itemRect.height / 2 - railRect.top,
+      })
+    }
+
+    const hideHistoryHover = () => setHistoryHover(null)
+
+    const roundHistoryPreview = (round) => {
+      const question = String(round && round.content || '').replace(/\s+/g, ' ').trim()
+      const hasImage = (round && Array.isArray(round.attachments) ? round.attachments : []).some((item) => item && item.kind === 'image')
+      const project = round && round.project
+      const answers = round && Array.isArray(round.answers) ? round.answers : []
+      const answer = (project && project.final && project.final.text)
+        || (round && round.host && round.host.text)
+        || answers.map((item) => item && item.text).filter(Boolean).join(' ')
+      return {
+        question: (question || (hasImage ? '（图片消息）' : '（无文本）')).slice(0, 100),
+        answer: String(answer || '').replace(/\s+/g, ' ').trim().slice(0, 140),
+      }
     }
 
     const selectActive = (id) => {
-      if (busy) return
       const target = sessionsRef.current.find((item) => item.id === id)
       if (target?.architecture === 'peer') setDebatesOpen(true)
       setSessionMenuId('')
@@ -4455,11 +4868,12 @@ export function createNativeApp(React, options = {}) {
       setAttachMenuOpen(false)
       setPermissionMenuOpen(false)
       setSlashMenuOpen(false)
+      setHistoryActive(-1)
+      setHistoryHover(null)
       activeIdRef.current = id
       setActiveId(id)
       writeStored(ACTIVE_KEY, id)
       setError('')
-      setBusy(false)
     }
 
     useEffect(() => {
@@ -4700,13 +5114,14 @@ export function createNativeApp(React, options = {}) {
     }, [sessions, activeId])
 
     useEffect(() => {
+      stickRef.current = true
       setStick(true)
       requestAnimationFrame(() => scrollBottom())
     }, [activeId])
 
     useEffect(() => {
-      if (stick) scrollIfStick()
-    }, [sessions, busy])
+      if (stickRef.current) scrollIfStick()
+    }, [sessions])
 
     useEffect(() => {
       const node = inputRef.current
@@ -4770,7 +5185,8 @@ export function createNativeApp(React, options = {}) {
     }
 
     const openSessionSettings = () => {
-      if (busy) return
+      const current = sessionsRef.current.find((item) => item.id === activeIdRef.current)
+      if (current && (current.rounds || []).some(roundIsRunning)) return
       if (!sessionsRef.current.some((item) => item.id === activeIdRef.current)) return
       closeUsage()
       setSessionSettingsOpen(true)
@@ -4795,17 +5211,18 @@ export function createNativeApp(React, options = {}) {
     }
 
     const requestDeleteSession = (id) => {
-      if (busy) return
-      if (!sessionsRef.current.some((item) => item.id === id)) return
+      const target = sessionsRef.current.find((item) => item.id === id)
+      if (!target) return
+      if ((target.rounds || []).some(roundIsRunning)) return
       setSessionMenuId('')
       setDeleteSessionId(id)
       setTraceOpen(false)
     }
 
     const removeSession = (id) => {
-      if (busy) return
       const target = sessionsRef.current.find((item) => item.id === id)
       if (!target) return
+      if ((target.rounds || []).some(roundIsRunning)) return
       let remaining = sessionsRef.current.filter((item) => item.id !== id)
       if (!remaining.length) {
         const seats = rows.slice(0, memberLimitFor('project')).map((row) => row.id)
@@ -4919,6 +5336,8 @@ export function createNativeApp(React, options = {}) {
     }, [usagePopup, closeUsage])
 
     const session = sessions.find((item) => item.id === activeId) || sessions[0] || null
+    const runningRound = session ? ([...session.rounds].reverse().find(roundIsRunning) || null) : null
+    const runningNow = Boolean(runningRound)
     const rows = providers
     const targets = session ? effectiveSeatIds(session, rows) : []
     const workspaceRoot = (harnessInfo && harnessInfo.workspace) || ''
@@ -5181,6 +5600,19 @@ export function createNativeApp(React, options = {}) {
         name: basenameOf(filePath),
         absolute: resolved.absolute,
       })
+    }
+    const revealResolvedFile = async (resolved) => {
+      if (!session || !resolved || resolved.kind !== 'file' || !resolved.ok) return
+      try {
+        await requestJson('/workspace/open', {
+          sessionId: session.id,
+          scope: resolved.scope,
+          path: resolved.path,
+        })
+        setError('')
+      } catch (err) {
+        setError(String((err && err.message) || err || '打开文件所在地失败'))
+      }
     }
     const openLink = (target, kindHint) => {
       const raw = String(target || '').trim()
@@ -5547,7 +5979,6 @@ export function createNativeApp(React, options = {}) {
     }
 
     const openCreateDialog = (architecture) => {
-      if (busy) return
       if (!rows.length) {
         openSettings()
         return
@@ -5556,7 +5987,6 @@ export function createNativeApp(React, options = {}) {
     }
 
     const startNewSessionFromDialog = (payload) => {
-      if (busy) return
       const fresh = createSession({ ...payload, answerStyle: 'concise' })
       sessionsRef.current.unshift(fresh)
       activeIdRef.current = fresh.id
@@ -5627,10 +6057,11 @@ export function createNativeApp(React, options = {}) {
     }
 
     /** One AbortController + run registry per send/resume attempt. */
-    const beginRun = (round, existingRunId = '') => {
+    const beginRun = (round, existingRunId = '', sessionId = '') => {
       const controller = new AbortController()
-      const run = { round, controller, runId: existingRunId || '', stopping: false }
-      runRef.current = run
+      const key = sessionId || activeIdRef.current || 'default'
+      const run = { sessionId: key, round, controller, runId: existingRunId || '', stopping: false }
+      runsRef.current.set(key, run)
       return run
     }
 
@@ -5639,7 +6070,7 @@ export function createNativeApp(React, options = {}) {
         clearTimeout(stopTimerRef.current)
         stopTimerRef.current = 0
       }
-      if (run && runRef.current === run) runRef.current = null
+      if (run && runsRef.current.get(run.sessionId) === run) runsRef.current.delete(run.sessionId)
       setStopping(false)
     }
 
@@ -5647,8 +6078,8 @@ export function createNativeApp(React, options = {}) {
       const id = String(runId || '').trim()
       if (!id) return
       round.runId = id
-      const run = runRef.current
-      if (run && run.round === round) {
+      const run = [...runsRef.current.values()].find((item) => item.round === round)
+      if (run) {
         run.runId = id
         // The user may have pressed stop before run-start arrived; now that the
         // backend knows the run id, forward the abort request.
@@ -5660,14 +6091,19 @@ export function createNativeApp(React, options = {}) {
     }
 
     const requestStop = () => {
-      const run = runRef.current
       const current = sessionsRef.current.find((item) => item.id === activeIdRef.current)
         || sessionsRef.current[0]
-      const target = (run && run.round) || (current && current.rounds && current.rounds.slice(-1)[0]) || null
+      const run = current ? runsRef.current.get(current.id) : null
+      const target = (run && run.round)
+        || (current && current.rounds && [...current.rounds].reverse().find(roundIsRunning))
+        || (current && current.rounds && current.rounds.slice(-1)[0])
+        || null
       if (!run && !target) return
       if (target) {
-        target.stopped = true
-        if (target.project && typeof target.project === 'object') target.project.stopped = true
+        if (run) {
+          target.stopped = true
+          if (target.project && typeof target.project === 'object') target.project.stopped = true
+        }
       }
       if (run) {
         run.stopping = true
@@ -5680,7 +6116,7 @@ export function createNativeApp(React, options = {}) {
         // the local fetch so a stuck connection cannot keep the UI busy.
         stopTimerRef.current = setTimeout(() => {
           stopTimerRef.current = 0
-          if (runRef.current === run && !run.controller.signal.aborted) {
+          if (runsRef.current.get(run.sessionId) === run && !run.controller.signal.aborted) {
             try {
               run.controller.abort()
             } catch {
@@ -5688,6 +6124,30 @@ export function createNativeApp(React, options = {}) {
             }
           }
         }, 1000)
+      }
+      if (!run && target) {
+        // The stream may have been lost when the panel remounted. Ask the
+        // backend to abort the persisted run, then close the round locally if
+        // there is no live stream to deliver the final event.
+        if (target.runId) postRunAbort(target.runId)
+        if (stopTimerRef.current) clearTimeout(stopTimerRef.current)
+        stopTimerRef.current = setTimeout(() => {
+          stopTimerRef.current = 0
+          if (current && runsRef.current.get(current.id)) return
+          if (roundIsRunning(target)) {
+            const now = Date.now()
+            const elapsed = elapsedOfRound(target, now)
+            target.running = false
+            target.runStartedAt = 0
+            target.elapsedMs = elapsed
+            target.stopped = true
+            if (target.project && typeof target.project === 'object') target.project.stopped = true
+            finishRound(target, Boolean(target.project))
+            setArtifactRefreshKey((value) => value + 1)
+            bump(true)
+          }
+          setStopping(false)
+        }, 1200)
       }
       setStopping(true)
       bump(false)
@@ -6251,6 +6711,7 @@ export function createNativeApp(React, options = {}) {
         }
         if (event.type === 'task-start' && task) {
           task.status = 'running'
+          task.startedAt = Date.now()
           task.attempts = Number(event.attempt) || task.attempts + 1
           if (event.workerId) task.workerId = event.workerId
           if (event.workerLabel) task.workerLabel = event.workerLabel
@@ -6366,7 +6827,11 @@ export function createNativeApp(React, options = {}) {
     }
 
     const finishRound = (round, projectMode) => {
-      if (round) round.endedAt = Date.now()
+      if (round) {
+        round.running = false
+        round.runStartedAt = 0
+        round.endedAt = Date.now()
+      }
       if (projectMode) {
         const project = round.project
         if (project && !project.gate) {
@@ -6517,6 +6982,7 @@ export function createNativeApp(React, options = {}) {
       let imageCount = attachments.filter((item) => item.kind === 'image').length
       for (const file of files) {
         const isImage = String(file.type || '').startsWith('image/')
+          || /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(String(file.name || ''))
         if (isImage && imageCount >= MAX_IMAGES) {
           setError(`最多一次带 ${MAX_IMAGES} 张图片`)
           continue
@@ -6535,8 +7001,77 @@ export function createNativeApp(React, options = {}) {
       }
     }
 
+    /** True when the drag payload contains real files (not dragged text/links). */
+    const isFileDrag = (event) => {
+      const transfer = event && event.dataTransfer
+      if (!transfer) return false
+      const types = [...(transfer.types || [])]
+      if (types.includes('Files')) return true
+      return [...(transfer.items || [])].some((item) => item && item.kind === 'file')
+    }
+
+    const handleFileDragEnter = (event) => {
+      if (!isFileDrag(event)) return
+      event.preventDefault()
+      event.stopPropagation()
+      dragDepthRef.current += 1
+      setDragActive(true)
+    }
+
+    const handleFileDragOver = (event) => {
+      if (!isFileDrag(event)) return
+      event.preventDefault()
+      event.stopPropagation()
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
+      if (!dragActive) setDragActive(true)
+    }
+
+    const handleFileDragLeave = (event) => {
+      if (dragDepthRef.current <= 0 && !dragActive) return
+      event.preventDefault()
+      event.stopPropagation()
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
+      if (dragDepthRef.current === 0) setDragActive(false)
+    }
+
+    const handleFileDrop = (event) => {
+      if (!isFileDrag(event)) return
+      event.preventDefault()
+      event.stopPropagation()
+      const transfer = event.dataTransfer
+      const files = [...(transfer?.files || [])]
+      if (!files.length && transfer?.items) {
+        for (const item of transfer.items) {
+          if (item && item.kind === 'file') {
+            const file = item.getAsFile()
+            if (file) files.push(file)
+          }
+        }
+      }
+      dragDepthRef.current = 0
+      setDragActive(false)
+      if (!files.length) return
+      addFiles(files)
+      requestAnimationFrame(() => inputRef.current?.focus())
+    }
+
+    const handleComposerPaste = (event) => {
+      const items = [...(event.clipboardData?.items || [])]
+      const files = []
+      for (const item of items) {
+        if (item && item.kind === 'file') {
+          const file = item.getAsFile()
+          if (file) files.push(file)
+        }
+      }
+      if (!files.length) return
+      event.preventDefault()
+      addFiles(files)
+    }
+
     const removeAttachment = (id) => {
       setAttachments((current) => current.filter((item) => item.id !== id))
+      setImagePreview((current) => (current && current.id === id ? null : current))
     }
 
     const imagesOfRound = (round) => (Array.isArray(round.attachments) ? round.attachments : [])
@@ -6569,7 +7104,7 @@ export function createNativeApp(React, options = {}) {
       const current = sessionsRef.current.find((item) => item.id === activeIdRef.current)
         || sessionsRef.current[0]
       const pendingAttachments = attachments.slice()
-      if (!current || busy || (!rawText && !pendingAttachments.length)) return
+      if (!current || current.rounds.some(roundIsRunning) || (!rawText && !pendingAttachments.length)) return
       if (!effectiveSeatIds(current, rows).length) {
         setError('这一组还没有入座成员，请先配置 API 座位。')
         return
@@ -6596,6 +7131,8 @@ export function createNativeApp(React, options = {}) {
           at: Date.now(),
           elapsedMs: 0,
           stopped: false,
+          running: true,
+          runStartedAt: Date.now(),
           project: {
             tasks: [],
             final: null,
@@ -6612,10 +7149,10 @@ export function createNativeApp(React, options = {}) {
             synthesisReasoning: '',
           },
         }
-        : { content: rawText, attachments: displayAttachments, answers: [], at: Date.now(), elapsedMs: 0, stopped: false }
+        : { content: rawText, attachments: displayAttachments, answers: [], at: Date.now(), elapsedMs: 0, stopped: false, running: true, runStartedAt: Date.now() }
       const roundIndex = current.rounds.length
       current.rounds.push(round)
-      const run = beginRun(round, round.runId || '')
+      const run = beginRun(round, round.runId || '', current.id)
       setInput('')
       setAttachments([])
       setAttachMenuOpen(false)
@@ -6623,7 +7160,7 @@ export function createNativeApp(React, options = {}) {
       setSlashMenuOpen(false)
       setSlashIndex(0)
       setError('')
-      setBusy(true)
+      stickRef.current = true
       setStick(true)
       setThinkingOpen(false)
       setThinkingRows({})
@@ -6652,11 +7189,12 @@ export function createNativeApp(React, options = {}) {
       } finally {
         closeNativeHarnessBridge(harnessBridge)
         round.elapsedMs = (Number(round.elapsedMs) || 0) + Math.max(0, Date.now() - timingStart)
+        round.running = false
+        round.runStartedAt = 0
         finishRound(round, projectMode)
         requestModelTitle(current, round)
         clearRun(run)
         setArtifactRefreshKey((value) => value + 1)
-        setBusy(false)
         bump(true)
         requestAnimationFrame(() => scrollIfStick())
       }
@@ -6665,17 +7203,22 @@ export function createNativeApp(React, options = {}) {
     const submitGate = async (round, roundIndex, gate, answers) => {
       const current = sessionsRef.current.find((item) => item.id === activeIdRef.current)
         || sessionsRef.current[0]
-      if (!current || busy) return
+      if (!current) return
       if (!round.runId) {
         setError('找不到这次运行的检查点，请刷新后重试。')
         return
       }
       setError('')
-      setBusy(true)
       setPermissionMenuOpen(false)
+      round.running = true
+      round.runStartedAt = Date.now()
+      round.endedAt = 0
+      round.stopped = false
+      if (round.project && typeof round.project === 'object') round.project.stopped = false
       const timingStart = Date.now()
       let harnessBridge = null
-      const run = beginRun(round, '')
+      const run = beginRun(round, '', current.id)
+      bump(false)
       try {
         harnessBridge = await openNativeHarnessBridge(activeHarnessPermission)
         await runProject(round, round.content || '', roundIndex, {
@@ -6694,11 +7237,12 @@ export function createNativeApp(React, options = {}) {
       } finally {
         closeNativeHarnessBridge(harnessBridge)
         round.elapsedMs = (Number(round.elapsedMs) || 0) + Math.max(0, Date.now() - timingStart)
+        round.running = false
+        round.runStartedAt = 0
         finishRound(round, true)
         requestModelTitle(current, round)
         clearRun(run)
         setArtifactRefreshKey((value) => value + 1)
-        setBusy(false)
         bump(true)
         requestAnimationFrame(() => scrollIfStick())
       }
@@ -6713,10 +7257,19 @@ export function createNativeApp(React, options = {}) {
     const projectSessions = sessions.filter((item) => item.architecture !== 'peer')
     const debateSessions = sessions.filter((item) => item.architecture === 'peer')
     const hasTrace = sessionRounds.length > 0
+
+    useEffect(() => {
+      const scroller = historyScrollerRef.current
+      if (!scroller || historyHover) return
+      const active = scroller.querySelector('.rtn-history-item.active')
+      if (!active) return
+      const target = active.offsetTop - Math.max(0, (scroller.clientHeight - active.offsetHeight) / 2)
+      scroller.scrollTo({ top: Math.max(0, target), behavior: 'smooth' })
+    }, [historyActive, sessionRounds.length, historyHover])
     const lastRound = sessionRounds[sessionRounds.length - 1] || null
     const lastRoundUsage = lastRound ? roundUsage(lastRound, rows) : null
-    const lastElapsedSeconds = lastRound && Number(lastRound.elapsedMs) > 0
-      ? Number(lastRound.elapsedMs) / 1000
+    const lastElapsedSeconds = lastRound
+      ? elapsedOfRound(lastRound, clockNow) / 1000
       : 0
     const speed = lastRoundUsage && lastElapsedSeconds > 0
       ? lastRoundUsage.totals.output / lastElapsedSeconds
@@ -6742,7 +7295,7 @@ export function createNativeApp(React, options = {}) {
       : `${Math.min(100, rawContextPct).toFixed(0)}%`
     const ringPct = Math.max(0, Math.min(100, rawContextPct))
     const contextTitle = `上下文占用（${occupancy.seatLabel || '当前席位'}）：最近一次主请求约 ${occupancy.used.toLocaleString('en-US')} tokens ÷ 有效输入 ${occupancy.capacity.toLocaleString('en-US')}（窗口 − 最大输出 − 5% 安全余量）。点击查看系统提示词 / 工具定义 / 对话消息拆解。`
-    const sendActive = !busy && booted && (input.trim().length > 0 || attachments.length > 0)
+    const sendActive = !runningNow && booted && (input.trim().length > 0 || attachments.length > 0)
     const slashPattern = /^\/([^\s]*)$/.exec(input)
     const slashQuery = slashPattern ? slashPattern[1].toLowerCase() : ''
     const slashVisible = slashMenuOpen && Boolean(slashPattern)
@@ -6836,7 +7389,6 @@ export function createNativeApp(React, options = {}) {
           h('button', {
             type: 'button',
             className: `rtn-session${active ? ' active' : ''}`,
-            disabled: busy,
             onClick: () => selectActive(item.id),
           },
             h('span', { className: 'rtn-session-title' }, item.title || '未命名课题组'),
@@ -6849,7 +7401,6 @@ export function createNativeApp(React, options = {}) {
             'aria-label': `${item.title || '会话'} 更多操作`,
             'aria-haspopup': 'menu',
             'aria-expanded': menuOpen,
-            disabled: busy,
             onClick: (event) => {
               event.stopPropagation()
               setSessionMenuId(menuOpen ? '' : item.id)
@@ -6914,9 +7465,13 @@ export function createNativeApp(React, options = {}) {
     const roundMeta = (round, index, visible) => {
       if (!visible) return null
       const usage = roundUsage(round, rows)
-      const elapsed = Number(round.elapsedMs ?? round.elapsed) || 0
-      const endedAt = Number(round.endedAt)
-        || (round.at && elapsed ? Number(round.at) + elapsed : 0)
+      const live = roundIsRunning(round)
+      const elapsed = live
+        ? elapsedOfRound(round, clockNow)
+        : Number(round.elapsedMs ?? round.elapsed) || 0
+      const endedAt = live
+        ? 0
+        : (Number(round.endedAt) || (round.at && elapsed ? Number(round.at) + elapsed : 0))
       const project = round.project || null
       const stopped = round.stopped === true
         || Boolean(project && (project.stopped || (project.final && project.final.stopped)))
@@ -6926,7 +7481,7 @@ export function createNativeApp(React, options = {}) {
       )
       const endClock = endedAt ? formatClock(endedAt) : ''
       if (!usage.totals.requests && !elapsed && !endClock) return null
-      const endLabel = stopped ? '已停止于' : aborted ? '中止于' : '完成于'
+      const endTitle = stopped ? '本轮停止时间' : aborted ? '本轮中止时间' : '本轮完成时间'
       return h('div', { className: 'rtn-round-meta' },
         usage.totals.requests
           ? h('button', {
@@ -6943,12 +7498,17 @@ export function createNativeApp(React, options = {}) {
             h('span', null, `用量 ${formatTokenCount(usage.totals.total)} tok`),
           )
           : null,
-        elapsed ? h('span', { className: 'rtn-round-duration' }, seconds(elapsed)) : null,
+        elapsed
+          ? h('span', {
+            className: `rtn-round-duration${live ? ' live' : ''}`,
+            title: live ? '本轮已执行时间' : '本轮用时',
+          }, seconds(elapsed))
+          : null,
         endClock
           ? h('span', {
             className: `rtn-round-time${stopped ? ' stopped' : aborted ? ' aborted' : ''}`,
-            title: `本轮${endLabel.replace('于', '')}：${new Date(endedAt).toLocaleString('zh-CN')}`,
-          }, `${endLabel} ${endClock}`)
+            title: `${endTitle}：${new Date(endedAt).toLocaleString('zh-CN')}`,
+          }, endClock)
           : null,
       )
     }
@@ -7096,8 +7656,10 @@ export function createNativeApp(React, options = {}) {
 
     const projectThinkingNode = (project) => {
       if (!project) return null
-      const phase = project.phase || 'planning'
       const tasks = Array.isArray(project.tasks) ? project.tasks : []
+      const phase = project.phase || (project.final
+        ? (project.final.status === 'running' ? 'synthesizing' : 'done')
+        : (tasks.length ? 'executing' : 'planning'))
       const hasPlan = phase === 'planning'
         || Boolean(project.planText)
         || Boolean(project.planReasoning)
@@ -7119,10 +7681,10 @@ export function createNativeApp(React, options = {}) {
       const planOpen = Boolean(thinkingRows.plan)
       const verifyOpen = Boolean(thinkingRows.verify)
       const synthOpen = Boolean(thinkingRows.synthesis)
-      const planStatus = phase === 'planning'
-        ? '拆解中…'
-        : (tasks.length ? `拆解为 ${tasks.length} 项` : '已完成')
-      const planSummary = planRollingSummary(project)
+      const planStatus = tasks.length
+        ? `拆解为 ${tasks.length} 项`
+        : (phase === 'planning' ? '拆解中…' : '已完成')
+      const planSummary = planRollingSummary(project, tasks)
       const planNodes = []
       if (hasPlan) {
         planNodes.push(h('div', { className: `rtn-thinking-item plan${planOpen ? ' open' : ''}`, key: 'thinking-plan' },
@@ -7159,8 +7721,9 @@ export function createNativeApp(React, options = {}) {
       }
       const taskNodes = tasks.map((task, index) => {
         const key = `task:${task.id || index}`
-        const open = Boolean(thinkingRows[key])
-        const rolling = taskRollingSummary(task)
+      const open = Boolean(thinkingRows[key])
+      const rolling = taskRollingSummary(task)
+      const activityText = task.status === 'running' ? rolling : taskWaitingReason(task, project.tasks)
         const failed = task.status === 'error' || task.ok === false
         const formatLabel = taskFormatLabel(task)
         const reassignLabel = taskReassignLabel(task)
@@ -7188,9 +7751,12 @@ export function createNativeApp(React, options = {}) {
               : null,
             retryLabel ? h('span', { className: 'rtn-thinking-tag retry' }, '重试') : null,
             h('span', { className: 'rtn-thinking-status' }, taskTraceStatus(task)),
-            h('span', { className: 'rtn-thinking-row-caret', 'aria-hidden': true }, open ? '▾' : '▸'),
-          ),
-          open
+        h('span', { className: 'rtn-thinking-row-caret', 'aria-hidden': true }, open ? '▾' : '▸'),
+      ),
+      activityText
+        ? h('div', { className: 'rtn-thinking-activity', title: activityText }, activityText)
+        : null,
+      open
             ? h('div', { className: 'rtn-thinking-item-body' },
               h('div', { className: 'rtn-thinking-roll' },
                 h('span', { className: 'rtn-thinking-roll-label' }, '滚动摘要'),
@@ -7374,13 +7940,88 @@ export function createNativeApp(React, options = {}) {
       )
     }
 
+    const fileLinksFromText = (text) => {
+      const files = []
+      const seen = new Set()
+      for (const token of extractLinks(text || '')) {
+        if (!token || token.kind !== 'file') continue
+        const resolved = resolveLinkTarget(token.target, linkRoots)
+        if (!resolved || resolved.kind !== 'file' || !resolved.ok) continue
+        const key = `${resolved.scope}:${resolved.path}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        files.push({
+          key,
+          name: basenameOf(resolved.path) || resolved.raw || '文件',
+          extension: fileExtensionOf(resolved.path) || '',
+          resolved,
+        })
+      }
+      return files
+    }
+
+    const roundDeliverables = (round) => {
+      const project = round && round.project
+      if (project) {
+        const final = project.final
+        if (!final || final.ok === false || final.aborted || final.stopped) return []
+        const fromFinal = fileLinksFromText(final.text || '')
+        if (fromFinal.length) return fromFinal
+        const fallback = (project.tasks || [])
+          .filter((task) => task && task.deliverable === 'file' && task.status === 'done'
+            && task.verdict && task.verdict.pass !== false && task.text)
+          .map((task) => task.text)
+          .join('\n')
+        return fileLinksFromText(fallback)
+      }
+      if (round && round.host && round.host.text && !round.host.pending) {
+        return fileLinksFromText(round.host.text)
+      }
+      return []
+    }
+
+    const deliverablesNode = (files) => {
+      if (!files.length) return null
+      return h('section', { className: 'rtn-deliverables', 'aria-label': '交付文件' },
+        h('div', { className: 'rtn-deliverables-head' }, '交付文件'),
+        h('div', { className: 'rtn-deliverables-grid' },
+          ...files.map((file) => h('div', { className: 'rtn-file-card', key: file.key },
+            h('button', {
+              type: 'button',
+              className: 'rtn-file-card-main',
+              title: `在侧边栏打开 ${file.name}`,
+              onClick: () => openLink(file.resolved.raw, 'file'),
+            },
+              h('span', { className: 'rtn-file-card-icon' }, h(FileIcon, { className: 'rtn-file-card-glyph' })),
+              h('span', { className: 'rtn-file-card-text' },
+                h('strong', null, file.name),
+                h('small', null, file.extension ? file.extension.toUpperCase() : '文件'),
+              ),
+            ),
+            h('button', {
+              type: 'button',
+              className: 'rtn-file-card-reveal',
+              title: '打开文件所在地',
+              'aria-label': `打开 ${file.name} 所在位置`,
+              onClick: (event) => {
+                event.stopPropagation()
+                revealResolvedFile(file.resolved)
+              },
+            }, h(OpenFolderIcon)),
+          )),
+        ),
+      )
+    }
+
     const projectRound = (round, index) => {
       const project = round.project || {}
       const gate = project.gate && Array.isArray(project.gate.questions) ? project.gate : null
       const final = project.final
-      const phase = project.phase
+      const phase = project.phase || (final
+        ? (final.status === 'running' ? 'synthesizing' : 'done')
+        : (Array.isArray(project.tasks) && project.tasks.length ? 'executing' : 'planning'))
       const finalRunning = Boolean(final && final.status === 'running')
-      const running = !gate && phase !== 'done' && (!final || finalRunning)
+      const running = !gate && phase !== 'done' && phase !== 'awaiting_user' && (!final || finalRunning)
       const stoppedFinal = Boolean(project.stopped || (final && final.stopped))
       const abortedFinal = Boolean(project.aborted || (final && final.aborted))
       let body
@@ -7388,7 +8029,7 @@ export function createNativeApp(React, options = {}) {
         body = h(GateCard, {
           key: gate.id,
           gate,
-          busy,
+          busy: runningNow,
           onSubmit: (answers) => submitGate(round, index, gate, answers),
         })
       } else if (final) {
@@ -7431,26 +8072,35 @@ export function createNativeApp(React, options = {}) {
       } else {
         body = h('div', { className: 'pending' }, '没有收到主管的答案。')
       }
-      return h('div', { className: 'round project-round', key: `round-${index}` },
+      return h('div', { className: 'round project-round', key: `round-${index}`, 'data-round-index': index },
         questionNode(round),
         round.error ? h('div', { className: 'rtn-round-error' }, round.error) : null,
         (running || abortedFinal) ? projectThinkingNode(project) : null,
         body,
-        roundMeta(round, index, !gate && (phase === 'done' || phase === undefined)),
+        phase === 'done' ? deliverablesNode(roundDeliverables(round)) : null,
+        roundMeta(round, index, !gate && (running || phase === 'done' || phase === undefined)),
       )
     }
 
     const peerRound = (round, index) => {
       const done = (round.answers || []).every((answer) => !answer.pending)
         && (!round.host || !round.host.pending)
-      return h('div', { className: 'round', key: `round-${index}` },
+      return h('div', { className: 'round', key: `round-${index}`, 'data-round-index': index },
         questionNode(round),
         round.error ? h('div', { className: 'rtn-round-error' }, round.error) : null,
         (round.answers || []).length
           ? h('div', { className: 'answers' }, ...round.answers.map((answer) => answerCard(answer)))
-          : h('div', { className: 'pending' }, busy ? '桌上正在回答…' : (round.stopped ? '已停止' : '没有回答')),
-        round.host ? hostCard(round.host) : null,
-        roundMeta(round, index, done),
+          : h('div', { className: 'pending' }, roundIsRunning(round) ? '桌上正在回答…' : (round.stopped ? '已停止' : '没有回答')),
+        round.host
+          ? (round.host.pending && !round.host.text
+            ? h('div', { className: 'rtn-host-pending' },
+              h('span', { className: 'dot', 'aria-hidden': true }),
+              h('span', null, '主持人正在汇总…'),
+            )
+            : hostCard(round.host))
+          : null,
+        deliverablesNode(roundDeliverables(round)),
+        roundMeta(round, index, done || roundIsRunning(round)),
       )
     }
 
@@ -8119,11 +8769,21 @@ export function createNativeApp(React, options = {}) {
     const deleteSessionTarget = deleteSessionId
       ? sessions.find((item) => item.id === deleteSessionId) || null
       : null
+    const historyHoverPreview = historyHover && sessionRounds[historyHover.index]
+      ? roundHistoryPreview(sessionRounds[historyHover.index])
+      : null
 
     return h(LinkContext.Provider, { value: linkContextValue },
       h(React.Fragment, null,
       h('style', { dangerouslySetInnerHTML: { __html: styles + legacyStyles } }),
-      h('div', { className: 'rtn-app' },
+      h('div', {
+        className: `rtn-app${dragActive ? ' rtn-drag-active' : ''}`,
+        ref: appRef,
+        onDragEnter: handleFileDragEnter,
+        onDragOver: handleFileDragOver,
+        onDragLeave: handleFileDragLeave,
+        onDrop: handleFileDrop,
+      },
         h('div', { className: 'rtn-rail' },
           h('button', {
             type: 'button',
@@ -8142,7 +8802,7 @@ export function createNativeApp(React, options = {}) {
           }, h(SearchIcon)),
         ),
         sidebarOpen ? h('aside', { className: 'rtn-side' },
-          h('button', { type: 'button', className: 'rtn-new', disabled: busy, onClick: () => openCreateDialog('project') }, '＋ 新会话'),
+          h('button', { type: 'button', className: 'rtn-new', onClick: () => openCreateDialog('project') }, '＋ 新会话'),
           h('button', { type: 'button', className: 'rtn-side-link', onClick: openCardLibrary },
             h(CardsIcon),
             h('span', null, '成员卡'),
@@ -8165,7 +8825,6 @@ export function createNativeApp(React, options = {}) {
                 className: 'rtn-debate-new',
                 title: '新建辩论会',
                 'aria-label': '新建辩论会',
-                disabled: busy,
                 onClick: () => openCreateDialog('peer'),
               }, h(PlusIcon)),
             ),
@@ -8208,33 +8867,20 @@ export function createNativeApp(React, options = {}) {
             ),
           ),
         ) : null,
-        h('main', { className: 'rtn-main' },
+        h('main', { className: `rtn-main${sessionRounds.length > 1 ? ' rtn-has-history' : ''}` },
           h('div', { className: 'rtn-top' },
             h('span', { className: 'rtn-top-title' }, session?.title || '圆桌ai'),
             h('div', { className: 'rtn-top-actions' },
-              busy
-                ? h('button', {
-                  type: 'button',
-                  className: `rtn-stop-btn${stopping ? ' stopping' : ''}`,
-                  title: stopping ? '正在停止本轮…' : '停止本轮生成',
-                  'aria-label': stopping ? '正在停止本轮' : '停止本轮生成',
-                  'aria-disabled': String(stopping),
-                  onClick: requestStop,
-                },
-                  h(StopIcon, { className: 'rtn-stop-btn-icon' }),
-                  h('span', null, stopping ? '正在停止…' : '停止'),
-                )
-                : null,
               session
                 ? h('button', {
                   type: 'button',
                   className: `rtn-artifact-btn${artifactOpen ? ' active' : ''}`,
                   'aria-expanded': artifactOpen,
+                  'aria-label': artifactOpen ? '收起产物与预览' : '打开产物与预览',
                   title: '查看本会话产物与工作区文件',
                   onClick: () => (artifactOpen ? closeArtifacts() : openArtifacts()),
                 },
                   h(ArtifactIcon, { className: 'rtn-artifact-btn-icon' }),
-                  h('span', null, '产物'),
                 )
                 : null,
             ),
@@ -8244,7 +8890,10 @@ export function createNativeApp(React, options = {}) {
             ref: chatRef,
             onScroll: (event) => {
               const node = event.currentTarget
-              setStick(node.scrollHeight - node.scrollTop - node.clientHeight < 90)
+              const next = node.scrollHeight - node.scrollTop - node.clientHeight < 90
+              stickRef.current = next
+              setStick(next)
+              updateHistoryActive(node)
             },
           },
             sessionRounds.length
@@ -8300,6 +8949,47 @@ export function createNativeApp(React, options = {}) {
                 ),
               ),
           ),
+          sessionRounds.length > 1
+            ? h('nav', {
+              className: 'rtn-history-rail',
+              'aria-label': '会话历史',
+              ref: historyRailRef,
+              onMouseLeave: hideHistoryHover,
+            },
+              h('div', { className: 'rtn-history-scroller', ref: historyScrollerRef },
+                ...sessionRounds.map((round, index) => {
+                  const preview = roundHistoryPreview(round)
+                  const activeIndex = historyActive >= 0 && historyActive < sessionRounds.length
+                    ? historyActive
+                    : sessionRounds.length - 1
+                  return h('button', {
+                    type: 'button',
+                    key: `history-${index}`,
+                    className: `rtn-history-item${index === activeIndex ? ' active' : ''}`,
+                    'aria-label': preview.question,
+                    onMouseEnter: (event) => showHistoryHover(index, event.currentTarget),
+                    onFocus: (event) => showHistoryHover(index, event.currentTarget),
+                    onBlur: hideHistoryHover,
+                    onClick: () => jumpToRound(index),
+                  },
+                    h('span', { className: 'rtn-history-bar', 'aria-hidden': true }),
+                  )
+                }),
+              ),
+              historyHoverPreview
+                ? h('div', {
+                  className: 'rtn-history-pop',
+                  role: 'tooltip',
+                  style: { '--history-preview-top': `${historyHover ? historyHover.top : 0}px` },
+                },
+                  h('span', { className: 'rtn-history-q' }, historyHoverPreview.question),
+                  historyHoverPreview.answer
+                    ? h('span', { className: 'rtn-history-a' }, historyHoverPreview.answer)
+                    : null,
+                )
+                : null,
+            )
+            : null,
           h('div', { className: 'rtn-composer-wrap' },
             h('div', { className: 'rtn-composer-inner rtn-legacy-ui rtn-legacy-inline' },
               error ? h('div', { className: 'error', role: 'alert' }, error) : null,
@@ -8307,26 +8997,44 @@ export function createNativeApp(React, options = {}) {
                 h('div', { className: 'composer-box rtn-composer-harness' },
                   attachments.length
                     ? h('div', { className: 'attachments' },
-                      ...attachments.map((attachment) => h('div', { className: 'attachment', key: attachment.id },
-                        attachment.kind === 'image'
-                          ? h('img', {
-                            className: 'attachment-thumb',
-                            src: attachment.dataUrl,
-                            alt: attachment.name || '图片',
-                          })
-                          : h('span', { className: 'attachment-icon' }, h(FileIcon, { className: 'ui-icon' })),
-                        h('span', { className: 'attachment-name', title: attachment.name }, attachment.name),
-                        attachment.kind === 'file'
-                          ? h('span', { className: 'note' }, attachment.truncated ? '已截断' : `${attachment.chars || 0} 字`)
-                          : null,
-                        h('button', {
-                          type: 'button',
-                          className: 'attachment-remove',
-                          title: '移除',
-                          'aria-label': `移除 ${attachment.name}`,
-                          onClick: () => removeAttachment(attachment.id),
-                        }, '×'),
-                      )),
+                      ...attachments.map((attachment) => (attachment.kind === 'image'
+                        ? h('div', { className: 'attachment attachment-image', key: attachment.id, title: attachment.name || '图片' },
+                          h('button', {
+                            type: 'button',
+                            className: 'attachment-image-open',
+                            title: `点击放大 ${attachment.name || '图片'}`,
+                            'aria-label': `点击放大图片 ${attachment.name || ''}`,
+                            onClick: () => setImagePreview(attachment),
+                          },
+                            h('img', {
+                              className: 'attachment-thumb',
+                              src: attachment.dataUrl,
+                              alt: attachment.name || '图片',
+                            }),
+                          ),
+                          h('button', {
+                            type: 'button',
+                            className: 'attachment-remove attachment-image-close',
+                            title: '移除',
+                            'aria-label': `移除 ${attachment.name || '图片'}`,
+                            onClick: (event) => {
+                              event.stopPropagation()
+                              removeAttachment(attachment.id)
+                            },
+                          }, '×'),
+                        )
+                        : h('div', { className: 'attachment', key: attachment.id },
+                          h('span', { className: 'attachment-icon' }, h(FileIcon, { className: 'ui-icon' })),
+                          h('span', { className: 'attachment-name', title: attachment.name }, attachment.name),
+                          h('span', { className: 'note' }, attachment.truncated ? '已截断' : `${attachment.chars || 0} 字`),
+                          h('button', {
+                            type: 'button',
+                            className: 'attachment-remove',
+                            title: '移除',
+                            'aria-label': `移除 ${attachment.name}`,
+                            onClick: () => removeAttachment(attachment.id),
+                          }, '×'),
+                        ))),
                     )
                     : null,
                   h('div', { className: 'rtn-composer-input' },
@@ -8335,7 +9043,7 @@ export function createNativeApp(React, options = {}) {
                       className: 'rtn-composer-textarea',
                       value: input,
                       rows: 1,
-                      disabled: busy || !booted,
+                      disabled: runningNow || !booted,
                       placeholder: '提问、想象、构建任何事物…',
                       'aria-expanded': String(slashVisible),
                       'aria-haspopup': 'listbox',
@@ -8351,6 +9059,7 @@ export function createNativeApp(React, options = {}) {
                           setSlashMenuOpen(false)
                         }
                       },
+                      onPaste: handleComposerPaste,
                       onKeyDown: (event) => {
                         if (slashVisible) {
                           if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -8404,7 +9113,7 @@ export function createNativeApp(React, options = {}) {
                           id: 'rtn-permission-btn',
                           type: 'button',
                           className: 'rtn-permission-btn',
-                          disabled: busy || !booted,
+                          disabled: runningNow || !booted,
                           title: activeHarnessOption?.description || 'Harness 工具权限',
                           'aria-haspopup': 'menu',
                           'aria-expanded': permissionMenuOpen,
@@ -8453,7 +9162,7 @@ export function createNativeApp(React, options = {}) {
                       )
                       : null,
                     h('span', { className: 'rtn-composer-spacer' }),
-                    busy
+                    runningNow
                       ? h('button', {
                         type: 'button',
                         className: `send-btn stop${stopping ? ' stopping' : ''}`,
@@ -8567,7 +9276,7 @@ export function createNativeApp(React, options = {}) {
                       onClick: toggleTrace,
                     }, '轨迹')
                     : null,
-                  busy
+                  runningNow
                     ? h('span', { className: `status-item rtn-status-busy${stopping ? ' stopping' : ''}` },
                       stopping ? '正在停止…' : '生成中…')
                     : null,
@@ -8608,6 +9317,42 @@ export function createNativeApp(React, options = {}) {
         ),
         usageOverlay,
         approxTipNode,
+        dragActive
+          ? h('div', { className: 'rtn-drop-overlay', role: 'status', 'aria-live': 'polite' },
+            h('div', { className: 'rtn-drop-card' },
+              h('span', { className: 'rtn-drop-glyph', 'aria-hidden': true }, '＋'),
+              h('strong', null, '松开即可添加图片或文件'),
+              h('span', null, '会自动附到输入框，和点「＋」上传一样'),
+            ),
+          )
+          : null,
+        imagePreview
+          ? h('div', {
+            className: 'rtn-image-lightbox',
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-label': `图片预览：${imagePreview.name || '图片'}`,
+            onClick: () => setImagePreview(null),
+          },
+            h('img', {
+              className: 'rtn-image-lightbox-img',
+              src: imagePreview.dataUrl,
+              alt: imagePreview.name || '图片',
+              onClick: (event) => event.stopPropagation(),
+            }),
+            h('button', {
+              type: 'button',
+              className: 'rtn-image-lightbox-close',
+              title: '关闭图片预览',
+              'aria-label': '关闭图片预览',
+              onClick: (event) => {
+                event.stopPropagation()
+                setImagePreview(null)
+              },
+            }, '×'),
+            h('span', { className: 'rtn-image-lightbox-name' }, imagePreview.name || '图片'),
+          )
+          : null,
         artifactSidebarNode,
         traceOpen && hasTrace
           ? h(LegacyTracePanel, {
@@ -8694,7 +9439,7 @@ export function createNativeApp(React, options = {}) {
           ? h(LegacyDeleteSessionDialog, {
             key: `delete-session-${deleteSessionTarget.id}`,
             session: deleteSessionTarget,
-            busy,
+            busy: Boolean(deleteSessionTarget && (deleteSessionTarget.rounds || []).some(roundIsRunning)),
             onCancel: () => setDeleteSessionId(''),
             onConfirm: () => removeSession(deleteSessionTarget.id),
           })

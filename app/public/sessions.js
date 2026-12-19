@@ -223,10 +223,11 @@ function normalizeAnswer(raw) {
   if (!id) return null
   const content = typeof raw.text === 'string' ? raw.text.slice(0, 24_000) : ''
   const error = typeof raw.error === 'string' ? raw.error.slice(0, 2_000) : ''
-  const ok = raw.ok === true && content.trim() !== ''
+  const pending = raw.pending === true
+  const ok = raw.ok !== false && (pending || content.trim() !== '')
   const aborted = raw.aborted === true || raw.errorKind === 'aborted'
   // A card with neither an answer nor a reason carries nothing worth keeping.
-  if (!ok && !error && !aborted) return null
+  if (!ok && !error && !aborted && !pending) return null
   return {
     id,
     label: text(raw.label, 40) || id,
@@ -237,6 +238,7 @@ function normalizeAnswer(raw) {
     error: error || (aborted ? '已停止' : ''),
     errorKind: text(raw.errorKind, 40),
     aborted,
+    pending,
     ms: Number.isFinite(raw.ms) ? raw.ms : 0,
     usage: normalizeUsage(raw.usage),
     context: normalizeContext(raw.context),
@@ -249,9 +251,10 @@ function normalizeHost(raw) {
   if (!id) return null
   const content = typeof raw.text === 'string' ? raw.text.slice(0, 24_000) : ''
   const error = typeof raw.error === 'string' ? raw.error.slice(0, 2_000) : ''
-  const ok = raw.ok === true && content.trim() !== ''
+  const pending = raw.pending === true
+  const ok = raw.ok !== false && (pending || content.trim() !== '')
   const aborted = raw.aborted === true || raw.errorKind === 'aborted'
-  if (!ok && !error && !aborted) return null
+  if (!ok && !error && !aborted && !pending) return null
   return {
     id,
     label: text(raw.label, 40) || id,
@@ -262,6 +265,7 @@ function normalizeHost(raw) {
     error: error || (aborted ? '已停止' : ''),
     errorKind: text(raw.errorKind, 40),
     aborted,
+    pending,
     ms: Number.isFinite(raw.ms) ? raw.ms : 0,
     usage: normalizeUsage(raw.usage),
     context: normalizeContext(raw.context),
@@ -365,6 +369,27 @@ function normalizeMemberFailure(raw) {
   return entry
 }
 
+/** Trace steps and reasoning are part of the visible thinking panel; keep them
+ * across a refresh instead of dropping the whole plan/task history on load. */
+function normalizeSteps(raw) {
+  return (Array.isArray(raw) ? raw : []).slice(-80).map((step, index) => {
+    if (!step || typeof step !== 'object') return null
+    const ms = Number(step.ms)
+    return {
+      id: text(step.id, 80) || `step-${index}`,
+      kind: text(step.kind, 20),
+      name: text(step.name, 120),
+      summary: text(step.summary, 500),
+      status: text(step.status, 20),
+      ok: step.ok !== false,
+      ms: Number.isFinite(ms) ? Math.max(0, Math.round(ms)) : 0,
+      arguments: text(step.arguments, 4_000),
+      text: text(step.text, 4_000),
+      error: text(step.error, 1_000),
+    }
+  }).filter(Boolean)
+}
+
 function normalizeProject(raw) {
   if (!raw || typeof raw !== 'object') return null
   const tasks = (Array.isArray(raw.tasks) ? raw.tasks : []).slice(0, 5).map((task, index) => {
@@ -391,15 +416,20 @@ function normalizeProject(raw) {
       format: text(item.format, 20),
       dependsOn: (Array.isArray(item.dependsOn) ? item.dependsOn : []).map((id) => text(id, 20)).filter(Boolean).slice(0, 4),
       attempts: Number.isFinite(item.attempts) ? Math.max(1, Math.min(9, Math.round(item.attempts))) : 1,
+      startedAt: Number.isFinite(item.startedAt) ? Math.max(0, Math.round(item.startedAt)) : 0,
       reworks: Number.isFinite(reworks) ? Math.max(0, Math.min(9, Math.round(reworks))) : 0,
       verifyRound: Number.isFinite(verifyRound) ? Math.max(0, Math.min(9, Math.round(verifyRound))) : 0,
       retrying: item.retrying === true,
       retry: normalizeRetry(item.retry),
+      retryError: text(item.retryError, 500),
+      retryErrorKind: text(item.retryErrorKind, 40),
       reassign: normalizeReassign(item.reassign),
       reassignedFrom: text(item.reassignedFrom, 60),
       takenOverByLead: item.takenOverByLead === true,
       memberFailure: normalizeMemberFailure(item.memberFailure),
       feedback: text(item.feedback, 600),
+      steps: normalizeSteps(item.steps),
+      reasoning: text(item.reasoning, 8_000),
       verdict: item.verdict && typeof item.verdict === 'object'
         ? { pass: item.verdict.pass !== false, feedback: text(item.verdict.feedback, 600) }
         : null,
@@ -421,12 +451,29 @@ function normalizeProject(raw) {
     : null
   const gate = normalizeClarifyGate(raw.gate)
   if (!tasks.length && !final && !gate) return null
+  const allowedPhases = ['planning', 'executing', 'verifying', 'synthesizing', 'awaiting_user', 'done']
+  let phase = allowedPhases.includes(raw.phase)
+    ? raw.phase
+    : (raw.final && raw.final.status === 'running')
+      ? 'synthesizing'
+      : final ? 'done' : tasks.length ? 'executing' : 'planning'
+  // Never let an old/stale `planning` phase hide a plan that already produced tasks.
+  if (phase === 'planning' && tasks.length && !final) phase = 'executing'
   return {
+    phase,
     tasks,
     final,
     leadId: text(raw.leadId, 80),
     leadLabel: text(raw.leadLabel, 60),
     leadModel: text(raw.leadModel, 120),
+    planText: text(raw.planText, 16_000),
+    planReasoning: text(raw.planReasoning, 8_000),
+    planSteps: normalizeSteps(raw.planSteps),
+    verifyReasoning: text(raw.verifyReasoning, 8_000),
+    verifySteps: normalizeSteps(raw.verifySteps),
+    verifyActive: raw.verifyActive === true,
+    synthesisReasoning: text(raw.synthesisReasoning, 8_000),
+    synthesisSteps: normalizeSteps(raw.synthesisSteps),
     planUsage: normalizeUsage(raw.planUsage),
     planContext: normalizeContext(raw.planContext),
     verifyUsage: (Array.isArray(raw.verifyUsage) ? raw.verifyUsage : [])
@@ -461,10 +508,13 @@ function normalizeRound(raw) {
   const at = Number.isFinite(raw.at) ? raw.at : 0
   // native-app writes `elapsedMs`; old builds and the legacy page write
   // `elapsed`. Keep both (and the end timestamp) so a refresh does not lose
-  // the duration or the "完成于 HH:MM" line.
+  // the duration or the end HH:MM.
   const elapsedSource = Number.isFinite(raw.elapsedMs) ? raw.elapsedMs : raw.elapsed
   const elapsed = Number.isFinite(elapsedSource) ? Math.max(0, Math.round(elapsedSource)) : 0
   const endedAt = Number.isFinite(raw.endedAt) ? Math.max(0, Math.round(raw.endedAt)) : 0
+  const running = raw.running === true && !endedAt && !raw.stopped
+    && !(raw.project && raw.project.final && raw.project.final.status !== 'running')
+  const runStartedAt = Number.isFinite(raw.runStartedAt) ? Math.max(0, Math.round(raw.runStartedAt)) : 0
   const project = normalizeProject(raw.project)
   const host = normalizeHost(raw.host)
   const runId = typeof raw.runId === 'string' && /^run_[a-z0-9]+$/.test(raw.runId) ? raw.runId : ''
@@ -476,6 +526,8 @@ function normalizeRound(raw) {
     elapsed,
     elapsedMs: elapsed,
     endedAt,
+    running,
+    runStartedAt,
     stopped: raw.stopped === true,
     project,
     host,
