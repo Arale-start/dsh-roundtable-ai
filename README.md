@@ -2,7 +2,7 @@
 
 `dsh-roundtable-ai` 把「AI 圆桌」搬进 DeepSeek Harness：在侧边栏打开原生圆桌面板，把多个 OpenAI 兼容模型放进固定座位，支持并行圆桌、项目组（规划 → 并行执行 → 验收 → 返工 → 汇总）与辩论会；同时把座位管理、项目组/辩论会问答注册为 Harness 可调用工具。
 
-> 当前版本 **0.2.28**（已同步到 [GitHub](https://github.com/Arale-start/dsh-roundtable-ai)，并发布到 [npm](https://www.npmjs.com/package/dsh-roundtable-ai)）。本仓库只包含 DSH 原生插件；没有独立 Web 版，也没有经典面板。
+> 当前版本 **0.2.29**（已同步到 [GitHub](https://github.com/Arale-start/dsh-roundtable-ai)，并发布到 [npm](https://www.npmjs.com/package/dsh-roundtable-ai)）。本仓库只包含 DSH 原生插件；没有独立 Web 版，也没有经典面板。
 
 ## 主要能力
 

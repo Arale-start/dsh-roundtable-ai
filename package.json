@@ -1,6 +1,6 @@
 {
   "name": "dsh-roundtable-ai",
-  "version": "0.2.28",
+  "version": "0.2.29",
   "description": "圆桌ai：在 DeepSeek Harness 侧边栏中打开 AI 圆桌，并把圆桌能力注册为 Harness 工具。",
   "type": "module",
   "main": "index.js",
