@@ -2,6 +2,7 @@
 // 聊天记录。这份文件只管数据形状和本地存取，不碰 DOM，方便直接跑测试。
 
 import { normalizeMemories } from './memory.js'
+import { finalUsageIsSingle } from './usage.js'
 
 export const SESSIONS_KEY = 'ai-roundtable:sessions:v1'
 export const LEGACY_ROUNDS_KEY = 'ai-roundtable:rounds'
@@ -164,7 +165,21 @@ function normalizeUsage(raw) {
   const total = pick(raw.total ?? raw.total_tokens) || input + output
   const cacheRead = pick(raw.cacheRead ?? raw.cached_tokens)
   if (!input && !output && !total) return null
-  return { input, output, total, cacheRead }
+  const usage = { input, output, total, cacheRead }
+  const cacheWrite = pick(raw.cacheWrite)
+  if (cacheWrite) usage.cacheWrite = cacheWrite
+  return usage
+}
+
+function normalizeTaskUsage(raw) {
+  const total = normalizeUsage(raw)
+  if (total && Array.isArray(raw.attempts)) {
+    const attempts = raw.attempts.map((item) => ({
+      model: text(item?.model, 120), label: text(item?.label, 60), usage: normalizeUsage(item?.usage),
+    })).filter((attempt) => attempt.usage)
+    if (attempts.length > 1) total.attempts = attempts
+  }
+  return total
 }
 
 function normalizeContext(raw) {
@@ -239,6 +254,9 @@ function normalizeAnswer(raw) {
     errorKind: text(raw.errorKind, 40),
     aborted,
     pending,
+    stopped: raw.stopped === true,
+    reasoning: text(raw.reasoning, 8_000),
+    steps: normalizeSteps(raw.steps),
     ms: Number.isFinite(raw.ms) ? raw.ms : 0,
     usage: normalizeUsage(raw.usage),
     context: normalizeContext(raw.context),
@@ -266,6 +284,9 @@ function normalizeHost(raw) {
     errorKind: text(raw.errorKind, 40),
     aborted,
     pending,
+    stopped: raw.stopped === true,
+    reasoning: text(raw.reasoning, 8_000),
+    steps: normalizeSteps(raw.steps),
     ms: Number.isFinite(raw.ms) ? raw.ms : 0,
     usage: normalizeUsage(raw.usage),
     context: normalizeContext(raw.context),
@@ -408,7 +429,7 @@ function normalizeProject(raw) {
       ok: item.ok !== false,
       error: text(item.error, 2_000),
       ms: Number.isFinite(item.ms) ? item.ms : 0,
-      usage: normalizeUsage(item.usage),
+      usage: normalizeTaskUsage(item.usage),
       context: normalizeContext(item.context),
       status: text(item.status, 20) || 'done',
       acceptance: text(item.acceptance, 400),
@@ -419,6 +440,8 @@ function normalizeProject(raw) {
       startedAt: Number.isFinite(item.startedAt) ? Math.max(0, Math.round(item.startedAt)) : 0,
       reworks: Number.isFinite(reworks) ? Math.max(0, Math.min(9, Math.round(reworks))) : 0,
       verifyRound: Number.isFinite(verifyRound) ? Math.max(0, Math.min(9, Math.round(verifyRound))) : 0,
+      currentTool: text(item.currentTool, 500),
+      verifying: item.verifying === true,
       retrying: item.retrying === true,
       retry: normalizeRetry(item.retry),
       retryError: text(item.retryError, 500),
@@ -427,17 +450,18 @@ function normalizeProject(raw) {
       reassignedFrom: text(item.reassignedFrom, 60),
       takenOverByLead: item.takenOverByLead === true,
       memberFailure: normalizeMemberFailure(item.memberFailure),
-      feedback: text(item.feedback, 600),
+      feedback: text(item.feedback, 1200),
       steps: normalizeSteps(item.steps),
       reasoning: text(item.reasoning, 8_000),
       verdict: item.verdict && typeof item.verdict === 'object'
-        ? { pass: item.verdict.pass !== false, feedback: text(item.verdict.feedback, 600) }
+        ? { pass: item.verdict.pass !== false, feedback: text(item.verdict.feedback, 1200) }
         : null,
     }
   })
   const finalRaw = raw.final && typeof raw.final === 'object' ? raw.final : null
   const final = finalRaw
     ? {
+      status: finalRaw.status === 'running' ? 'running' : 'done',
       text: typeof finalRaw.text === 'string' ? finalRaw.text.slice(0, 24_000) : '',
       ok: finalRaw.ok !== false,
       error: text(finalRaw.error, 2_000),
@@ -450,7 +474,7 @@ function normalizeProject(raw) {
     }
     : null
   const gate = normalizeClarifyGate(raw.gate)
-  if (!tasks.length && !final && !gate) return null
+  if (!tasks.length && !final && !gate && raw.phase !== 'planning') return null
   const allowedPhases = ['planning', 'executing', 'verifying', 'synthesizing', 'awaiting_user', 'done']
   let phase = allowedPhases.includes(raw.phase)
     ? raw.phase
@@ -476,6 +500,7 @@ function normalizeProject(raw) {
     synthesisSteps: normalizeSteps(raw.synthesisSteps),
     planUsage: normalizeUsage(raw.planUsage),
     planContext: normalizeContext(raw.planContext),
+    verifyContext: normalizeContext(raw.verifyContext),
     verifyUsage: (Array.isArray(raw.verifyUsage) ? raw.verifyUsage : [])
       .map(normalizeUsage)
       .filter(Boolean)
@@ -498,11 +523,10 @@ function normalizeProject(raw) {
 
 function normalizeRound(raw) {
   if (!raw || typeof raw !== 'object') return null
-  const content = typeof raw.content === 'string' ? raw.content.slice(0, 16_000) : ''
+  const content = typeof raw.content === 'string' ? raw.content.slice(0, 40_000) : ''
   const attachments = (Array.isArray(raw.attachments) ? raw.attachments : [])
     .map(normalizeAttachment)
     .filter(Boolean)
-    .slice(0, 8)
   if (!content.trim() && !attachments.length) return null
   const answers = Array.isArray(raw.answers) ? raw.answers.map(normalizeAnswer).filter(Boolean) : []
   const at = Number.isFinite(raw.at) ? raw.at : 0
@@ -520,6 +544,7 @@ function normalizeRound(raw) {
   const runId = typeof raw.runId === 'string' && /^run_[a-z0-9]+$/.test(raw.runId) ? raw.runId : ''
   return {
     content,
+    error: text(raw.error, 2000),
     answers,
     attachments,
     at,
@@ -749,7 +774,7 @@ export function usageTotals(session) {
   const totals = { requests: 0, input: 0, output: 0, total: 0, cacheRead: 0 }
   const add = (usage) => {
     if (!usage) return
-    totals.requests += 1
+    totals.requests += usage.attempts?.length || 1
     totals.input += usage.input || 0
     totals.output += usage.output || 0
     totals.total += usage.total || 0
@@ -758,11 +783,12 @@ export function usageTotals(session) {
   const rounds = session && Array.isArray(session.rounds) ? session.rounds : []
   for (const round of rounds) {
     for (const answer of (round && Array.isArray(round.answers) ? round.answers : [])) add(answer && answer.usage)
+    add(round?.host?.usage)
     if (round && round.project) {
       add(round.project.planUsage)
       for (const usage of (Array.isArray(round.project.verifyUsage) ? round.project.verifyUsage : [])) add(usage)
       for (const task of (Array.isArray(round.project.tasks) ? round.project.tasks : [])) add(task && task.usage)
-      add(round.project.final && round.project.final.usage)
+      if (finalUsageIsSingle(round.project.final)) add(round.project.final.usage)
     }
   }
   return totals

@@ -6,6 +6,10 @@
 // an existing workspace can be loaded with the same storage shape.
 
 import {
+  draftFor, prepareAttachments, isComposing, roundIsRunning, elapsedOfRound,
+  applyLiveCheckpointToRound, applyCheckpointToRound, finishRound, recoverInterrupted, replayDebate,
+} from './session-runtime.js'
+import {
   applyAutoSessionTitle,
   createSession,
   effectiveSeatIds,
@@ -20,8 +24,12 @@ import {
 import {
   CARD_LIMITS,
   PRESET_ROLES,
+  STAR_COVERS,
+  cardNamePresentation,
   createCard,
   effectiveCardIds,
+  isPresetCardId,
+  isStarCoverId,
   loadCards,
   normalizeCard,
   saveCards,
@@ -30,10 +38,15 @@ import {
 } from './roles.js'
 import { formatCost, roundUsage, sessionUsage } from './usage.js'
 import { contextOccupancyOfSession } from './compact.js'
+import { STAR_ICON_GLYPHS } from './icons.js'
 import styles from './native-app.styles.js'
 import legacyStyles from './native-legacy.styles.js'
+import onboardingStyles from './onboarding.styles.js?v=20261221-onboarding4'
+import starStyles from './star-hall.styles.js'
+import cardCoverStyles from './card-covers.styles.js'
 import { createDebateSeatPicker } from './native-seat-picker.js'
 import { RAW_TOOL_MARKUP_NOTICE, looksLikeRawToolMarkup } from './tool-markup.js'
+import { createOnboardingGuide, shouldShowOnboarding, markOnboardingSeen } from './onboarding.js?v=20261228-firstrun'
 import {
   applyProviderRemove,
   applyProviderSave,
@@ -42,19 +55,35 @@ import {
 } from './provider-settings.js'
 import {
   basenameOf,
-  collectSessionLinks,
-  extractLinks,
-  fileExtensionOf,
-  looksLikeDirectoryPath,
+  collectDeliverableFiles,
+  collectFileHints,
+  fileUrlToPath,
   parentDirectoryOf,
-  previewKindForName,
   resolveLinkTarget,
   tokenizeInline,
 } from './links.js'
 
+const contextTotalOf = (value) => Math.max(0, Number(value && value.total) || 0)
+const peakContextOf = (previous, next) => {
+  if (!next) return previous || null
+  if (!previous) return next
+  return contextTotalOf(next) >= contextTotalOf(previous) ? next : previous
+}
+const contextSourceLabel = (source) => {
+  const value = String(source || '')
+  if (value === 'plan') return '规划'
+  if (value === 'verify') return '验收'
+  if (value === 'final') return '汇总'
+  if (value === 'host') return '主持'
+  if (value === 'answer') return '发言'
+  if (value.startsWith('task:')) return `任务 ${value.slice(5)}`
+  return value || '请求'
+}
+
 const ACTIVE_KEY = 'ai-roundtable:active'
 const SIDEBAR_KEY = 'ai-roundtable:sidebar'
 const DEBATE_KEY = 'ai-roundtable:debate-open'
+const THEME_KEY = 'ai-roundtable:ui-theme'
 const HARNESS_PERMISSION_KEY = 'ai-roundtable:harness-permissions:v1'
 const HARNESS_PERMISSION_LABELS = Object.freeze({
   'read-only': '仅可查看',
@@ -78,7 +107,13 @@ function seconds(ms) {
   return `${hours}时${minutes % 60}分${secondsPart}秒`
 }
 
-const MAX_IMAGES = 6
+function formatBytes(value) {
+  const bytes = Number(value) || 0
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
 const MAX_IMAGE_EDGE = 1280
 const MAX_QUESTION_CHARS = 40_000
 
@@ -148,6 +183,8 @@ function sessionMatches(session, query) {
   if (String(session.title || '').toLowerCase().includes(needle)) return true
   return (session.rounds || []).some((round) =>
     String(round.content || '').toLowerCase().includes(needle) ||
+    String(round.host?.text || '').toLowerCase().includes(needle) ||
+    (round.attachments || []).some((item) => String(item.name || '').toLowerCase().includes(needle)) ||
     (round.answers || []).some((answer) => String(answer.text || '').toLowerCase().includes(needle)) ||
     String(round.project?.final?.text || '').toLowerCase().includes(needle),
   )
@@ -179,34 +216,126 @@ async function readEvents(response, onEvent) {
   }
 }
 
+/**
+ * Build the `dsh-resource://file/session/<sessionId>/<path>` address that the
+ * Harness document preview claims (0.2.21). Mirrors `sessionFileAddress()` /
+ * `fileAddressFor()` from `@deepseek-ai/dsh-util-workspace-path`: the path may
+ * be absolute or relative to the Session workspace, backslashes become `/`,
+ * leading `./` segments are dropped, every segment is URI-component-encoded
+ * and a Windows drive colon stays literal.
+ */
+export function dshFileAddressFor(sessionId, filePath) {
+  const id = String(sessionId || '').trim()
+  const rawPath = String(filePath || '').trim()
+  if (!id || !rawPath) return ''
+  const normalized = rawPath.replace(/\\/gu, '/').replace(/^(?:\.\/)+/u, '')
+  const encodeSegment = (segment) => encodeURIComponent(segment).replace(/%3A/giu, ':')
+  const encodedPath = normalized.split('/').map(encodeSegment).join('/')
+  return `dsh-resource://file/session/${encodeSegment(id)}/${encodedPath}`
+}
+
+/**
+ * Absolute local path carried by a clicked link, including paths outside the
+ * roundtable workspace roots. `resolveLinkTarget` rejects those; the Harness
+ * document preview reads any absolute path through the Session. Relative
+ * paths, bare names and drive-less prose are never guessed here.
+ */
+export function absoluteLinkPath(raw) {
+  let text = String(raw || '').trim().replace(/^<|>$/gu, '')
+  if (!text) return ''
+  if (/^file:\/\//iu.test(text)) text = fileUrlToPath(text)
+  if (/^[A-Za-z]:[\\/]/u.test(text) || /^\\\\[^\\]/u.test(text)) return text
+  if (/^\/[^/]/u.test(text)) {
+    const last = text.split('/').filter(Boolean).pop() || ''
+    if (/\.[A-Za-z0-9]{1,12}$/u.test(last) || text.endsWith('/')) return text
+  }
+  return ''
+}
+
+/**
+ * Resolve a clicked link to the absolute file target that Harness's native
+ * preview should open. `resolved` is the `resolveLinkTarget` result; when it
+ * is `ok` its `absolute` is used, otherwise an absolute raw target still
+ * opens natively. Returns null for URLs and unresolvable relative paths.
+ */
+export function nativeFileTargetOf(raw, resolved) {
+  const rawText = String(raw || '').trim().replace(/^<|>$/gu, '')
+  if (resolved && resolved.kind === 'file' && resolved.ok) {
+    const absolute = String(resolved.absolute || '').trim()
+    if (!absolute) return null
+    return {
+      path: absolute,
+      name: basenameOf(absolute) || basenameOf(resolved.path || '') || rawText,
+      scope: resolved.scope === 'root' ? 'root' : 'session',
+      relativePath: String(resolved.path || ''),
+    }
+  }
+  const absolute = absoluteLinkPath(rawText)
+  if (!absolute) return null
+  return { path: absolute, name: basenameOf(absolute) || rawText, scope: '', relativePath: '' }
+}
+
 export function createNativeApp(React, options = {}) {
   const h = React.createElement
   const { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useContext } = React
+  const OnboardingGuide = createOnboardingGuide(React)
   const apiBase = baseOf(options.apiBase)
   const assetBase = baseOf(options.assetBase ?? options.apiBase)
   const storage = options.storage || window.localStorage
+  // 0.2.21: Harness-native browser / document preview bridge from client.js.
+  // Absent in older clients and tests: callers fall back to window.open and
+  // the existing /workspace/open Explorer route.
+  const nativeBridge = options.nativeBridge && typeof options.nativeBridge === 'object'
+    ? options.nativeBridge
+    : {}
   // Markdown anchors get their click handler from this context so the renderer
   // never reaches into module globals or window.
   const LinkContext = React.createContext(null)
 
   const CARD_ART_BY_PRESET = {
-    'preset-host': 'host.jpg',
-    'preset-analyst': 'accountant.png',
-    'preset-critic': 'challenger.jpg',
-    'preset-engineer': 'engineer.jpg',
-    'preset-researcher': 'manager.jpg',
-    'preset-scribe': 'court-clerk.png',
+    'preset-host': 'host.webp',
+    'preset-analyst': 'accountant.webp',
+    'preset-critic': 'challenger.webp',
+    'preset-engineer': 'engineer.webp',
+    'preset-researcher': 'manager.webp',
+    'preset-scribe': 'court-clerk.webp',
   }
   const CARD_ART_FALLBACK = 'member-back.svg'
+  // 0.2.17: the six SVG originals (0.2.16) are 8–12 MB vector exports; rendering
+  // all six in the deck plus a blurred editor backdrop was the card-UI jank.
+  // Display art is now a 1024×1536 WebP rendered from the same 2:3 source; the
+  // SVG originals and the old jpg/png stay as ordered failure fallbacks.
+  const CARD_ART_FALLBACK_CHAIN = {
+    'host.webp': ['host.svg', 'host.jpg'],
+    'accountant.webp': ['accountant.svg', 'accountant.png'],
+    'challenger.webp': ['challenger.svg', 'challenger.jpg'],
+    'engineer.webp': ['engineer.svg', 'engineer.jpg'],
+    'manager.webp': ['manager.svg', 'manager.jpg'],
+    'court-clerk.webp': ['court-clerk.svg', 'court-clerk.png'],
+  }
+  // Small pre-blurred backdrops (480×720) so opening/typing in the editor does
+  // not run a 24px blur over a huge full-resolution image.
+  const CARD_ART_BLUR_BY_FILE = {
+    'host.webp': 'host-blur.webp',
+    'accountant.webp': 'accountant-blur.webp',
+    'challenger.webp': 'challenger-blur.webp',
+    'engineer.webp': 'engineer-blur.webp',
+    'manager.webp': 'manager-blur.webp',
+    'court-clerk.webp': 'court-clerk-blur.webp',
+  }
   const CARD_ART_RULES = [
-    [/manager|主管|经理|项目管理/i, 'manager.jpg'],
-    [/clerk|scribe|书记|记录员|记录|整理/i, 'court-clerk.png'],
-    [/accountant|会计|财务|分析|analyst/i, 'accountant.png'],
-    [/challenger|critic|质疑|挑战|批评/i, 'challenger.jpg'],
-    [/engineer|工程师|工程|研发|开发/i, 'engineer.jpg'],
-    [/host|主持/i, 'host.jpg'],
-    [/研究员|research/i, 'manager.jpg'],
+    [/manager|主管|经理|项目管理/i, 'manager.webp'],
+    [/clerk|scribe|书记|记录员|记录|整理/i, 'court-clerk.webp'],
+    [/accountant|会计|财务|分析|analyst/i, 'accountant.webp'],
+    [/challenger|critic|质疑|挑战|批评/i, 'challenger.webp'],
+    [/engineer|工程师|工程|研发|开发/i, 'engineer.webp'],
+    [/host|主持/i, 'host.webp'],
+    [/研究员|research/i, 'manager.webp'],
   ]
+  // Star covers are a separate pool for cards the user creates. Built-in
+  // presets always map through CARD_ART_BY_PRESET above and never enter this
+  // pool; old custom cards without a cover keep their legacy art mapping.
+  const starCoverOf = (card) => STAR_COVERS.find((cover) => cover.id === card?.coverId) || null
 
   const TRACE_KIND_LABELS = Object.freeze({
     think: '思考',
@@ -439,196 +568,6 @@ export function createNativeApp(React, options = {}) {
     return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
   }
 
-  /**
-   * A round is live when its transient run marker is set, or when its persisted
-   * project phase still says it is executing (older records / after a reload).
-   * Keeping this independent of React's transient `busy` flag is what keeps the
-   * stop button and live timer available after the panel remounts mid-run.
-   */
-  function roundIsRunning(round) {
-    if (!round || typeof round !== 'object' || round.stopped) return false
-    if (round.running === true) return true
-    if (round.endedAt) return false
-    const project = round.project
-    if (project) {
-      if (project.gate) return false
-      if (project.final && project.final.status !== 'running') return false
-      return project.phase !== 'done' && project.phase !== 'awaiting_user'
-    }
-    return (Array.isArray(round.answers) && round.answers.some((answer) => answer && answer.pending))
-      || Boolean(round.host && round.host.pending)
-  }
-
-  /** Elapsed wall time: persisted duration for finished rounds, live for running. */
-  function elapsedOfRound(round, now = Date.now()) {
-    const base = Number(round && (round.elapsedMs ?? round.elapsed)) || 0
-    if (round && roundIsRunning(round)) {
-      const started = Number(round.runStartedAt) || Number(round.at) || now
-      return base + Math.max(0, now - started)
-    }
-    return Math.max(0, base)
-  }
-
-  /**
-   * Rehydrate a round from the server checkpoint after the SSE stream was lost
-   * (panel remount, page refresh). The checkpoint stores worker results in a
-   * separate map, so merge them back into the task objects the UI renders.
-   */
-  function applyCheckpointToRound(round, checkpoint, now = Date.now()) {
-    if (!round || !checkpoint || typeof checkpoint !== 'object') return false
-    const liveElapsed = elapsedOfRound(round, now)
-    const project = round.project || (round.project = {})
-    const results = checkpoint.results && typeof checkpoint.results === 'object' ? checkpoint.results : {}
-    if (Array.isArray(checkpoint.tasks) && checkpoint.tasks.length) {
-      project.tasks = checkpoint.tasks.map((task, index) => {
-        const item = task && typeof task === 'object' ? task : {}
-        const id = String(item.id || `t${index + 1}`)
-        const result = results[id] && typeof results[id] === 'object' ? results[id] : {}
-        const verdict = item.verdict && typeof item.verdict === 'object'
-          ? { pass: item.verdict.pass !== false, feedback: item.verdict.feedback || '' }
-          : null
-        return {
-          ...item,
-          id,
-          title: item.title || '',
-          brief: item.brief || '',
-          acceptance: item.acceptance || '',
-          deliverable: item.deliverable === 'file' ? 'file' : 'text',
-          format: item.format || '',
-          workerId: item.workerId || '',
-          workerLabel: item.workerLabel || '成员',
-          workerColor: item.workerColor || '',
-          workerModel: item.workerModel || '',
-          text: typeof result.text === 'string' ? result.text : '',
-          ok: result.ok !== false && (!verdict || verdict.pass !== false),
-          error: result.error || '',
-          errorKind: result.errorKind || '',
-          ms: Number(result.ms) || 0,
-          usage: result.usage || null,
-          status: result.ok === false ? 'error' : 'done',
-          attempts: Number(item.attempts) || 1,
-          startedAt: 0,
-          reworks: Number(item.reworks) || 0,
-          verifyRound: Number(item.verifyRound) || 0,
-          dependsOn: Array.isArray(item.dependsOn) ? item.dependsOn : [],
-          retry: null,
-          retryError: '',
-          retryErrorKind: '',
-          retrying: false,
-          reassign: null,
-          reassigning: false,
-          verifying: false,
-          verdict,
-          feedback: item.feedback || '',
-        }
-      })
-    }
-    project.leadId = checkpoint.leadId || project.leadId || ''
-    project.leadLabel = checkpoint.leadLabel || project.leadLabel || ''
-    project.leadModel = checkpoint.leadModel || project.leadModel || ''
-    project.planUsage = checkpoint.planUsage || project.planUsage || null
-    project.verifyUsage = Array.isArray(checkpoint.verifyUsage) ? checkpoint.verifyUsage : (project.verifyUsage || [])
-    project.verifyRounds = Number.isFinite(checkpoint.verifyRounds) ? checkpoint.verifyRounds : (project.verifyRounds || 0)
-    project.failedMembers = Array.isArray(checkpoint.failedMembers) ? checkpoint.failedMembers : (project.failedMembers || [])
-    project.failures = Array.isArray(checkpoint.failures) ? checkpoint.failures : (project.failures || [])
-    const final = checkpoint.final && typeof checkpoint.final === 'object' ? checkpoint.final : null
-    const gate = checkpoint.gate && typeof checkpoint.gate === 'object' ? checkpoint.gate : null
-    project.gate = null
-    project.stopped = checkpoint.stopped === true || Boolean(final && final.stopped === true)
-    if (gate && !final) {
-      project.gate = gate
-      project.phase = 'awaiting_user'
-      project.final = null
-    } else {
-      project.phase = 'done'
-      if (final) {
-        project.final = {
-          ...final,
-          status: 'done',
-          ok: final.ok !== false,
-          aborted: final.aborted === true,
-          stopped: final.stopped === true || project.stopped,
-        }
-        project.aborted = project.final.aborted === true
-      } else {
-        const stopped = checkpoint.status === 'stopped' || checkpoint.stopped === true
-        project.final = {
-          text: '',
-          ok: false,
-          error: stopped
-            ? '本轮已停止，未继续执行。'
-            : '页面刷新或连接中断，本轮未能完成；可以重新发送消息继续。',
-          aborted: !stopped,
-          stopped,
-          failure: null,
-          ms: 0,
-          usage: null,
-          context: null,
-          status: 'done',
-        }
-        project.aborted = !stopped
-        project.stopped = stopped
-      }
-    }
-    round.stopped = project.stopped === true
-    round.aborted = project.aborted === true
-    round.running = false
-    round.runStartedAt = 0
-    round.endedAt = now
-    round.elapsedMs = Math.max(liveElapsed, Number(round.elapsedMs) || 0)
-    return true
-  }
-
-  /**
-   * Apply a live checkpoint while the server run is still active. Unlike
-   * applyCheckpointToRound this keeps the round live and only refreshes task
-   * progress, so a remount does not freeze every task at "等待".
-   */
-  function applyLiveCheckpointToRound(round, checkpoint) {
-    if (!round || !checkpoint || typeof checkpoint !== 'object' || !round.project) return false
-    const project = round.project
-    const liveTasks = Array.isArray(checkpoint.tasks) ? checkpoint.tasks : []
-    if (!liveTasks.length) return false
-    const byId = new Map(liveTasks.map((task) => [String(task && task.id || ''), task]))
-    let changed = false
-    const existing = Array.isArray(project.tasks) ? project.tasks : []
-    project.tasks = existing.map((task, index) => {
-      const current = byId.get(String(task && task.id || '')) || liveTasks[index]
-      if (!current) return task
-      const next = { ...task }
-      const assign = (key, value) => {
-        if (value === undefined) return
-        if (next[key] !== value) {
-          next[key] = value
-          changed = true
-        }
-      }
-      if (typeof current.status === 'string' && current.status) assign('status', current.status)
-      if (typeof current.text === 'string') assign('text', current.text)
-      if (typeof current.currentTool === 'string') assign('currentTool', current.currentTool)
-      if (typeof current.reasoning === 'string') assign('reasoning', current.reasoning)
-      if (typeof current.workerLabel === 'string' && current.workerLabel) assign('workerLabel', current.workerLabel)
-      if (typeof current.workerId === 'string' && current.workerId) assign('workerId', current.workerId)
-      if (typeof current.workerColor === 'string' && current.workerColor) assign('workerColor', current.workerColor)
-      if (typeof current.workerModel === 'string' && current.workerModel) assign('workerModel', current.workerModel)
-      if (Number.isFinite(current.attempts)) assign('attempts', current.attempts)
-      if (current.verdict) assign('verdict', current.verdict)
-      if (typeof current.feedback === 'string') assign('feedback', current.feedback)
-      if (typeof current.verifying === 'boolean') assign('verifying', current.verifying)
-      if ((!Array.isArray(next.steps) || !next.steps.length) && next.currentTool) {
-        next.steps = [{
-          kind: 'tool',
-          name: '',
-          summary: next.currentTool,
-          status: next.status === 'running' ? 'running' : 'done',
-        }]
-        changed = true
-      }
-      return next
-    })
-    return changed
-  }
-
   /** "5s 后重试" for a `task-retry` payload; short delays stay in ms. */
   function retryDelayText(retry) {
     const delay = Number(retry && retry.delayMs) || 0
@@ -683,6 +622,7 @@ export function createNativeApp(React, options = {}) {
     const steps = Array.isArray(target.steps) ? target.steps : []
     const step = {
       id: event.toolCallId || `tool_${Date.now()}_${steps.length}`,
+      taskId: event.taskId || '',
       kind: traceKindOf(event.name, event.category),
       name: event.name || '',
       summary: event.summary || event.name || '工具调用',
@@ -701,9 +641,10 @@ export function createNativeApp(React, options = {}) {
   function finishToolStep(target, event) {
     if (!target || !event) return null
     const steps = Array.isArray(target.steps) ? target.steps : []
-    let step = steps.find((item) => item && item.id === event.toolCallId)
+    let step = steps.find((item) => item?.status === 'running' && item.id === event.toolCallId)
     if (!step) {
-      step = [...steps].reverse().find((item) => item && item.status === 'running' && item.name === event.name)
+      step = [...steps].reverse().find((item) => item && item.status === 'running'
+        && item.name === event.name && (!event.taskId || item.taskId === event.taskId))
     }
     if (!step) {
       step = appendToolStep(target, event)
@@ -718,19 +659,55 @@ export function createNativeApp(React, options = {}) {
     return step
   }
 
-  function cardArtUrl(card) {
+  function cardArtFile(card) {
     const preset = card && CARD_ART_BY_PRESET[card.id]
-    if (preset) return `${assetBase}/assets/cards/${preset}`
+    if (preset) return preset
+    const cover = starCoverOf(card)
+    if (cover) return `covers/${cover.file}`
     const haystack = `${(card && card.name) || ''} ${(card && card.title) || ''} ${(card && card.prompt) || ''}`.toLowerCase()
     const match = CARD_ART_RULES.find(([pattern]) => pattern.test(haystack))
-    return `${assetBase}/assets/cards/${match ? match[1] : CARD_ART_FALLBACK}`
+    return match ? match[1] : CARD_ART_FALLBACK
   }
 
-  async function requestJson(path, body) {
+  function cardArtUrl(card) {
+    return `${assetBase}/assets/cards/${cardArtFile(card)}`
+  }
+
+  function cardArtFallbackChain(card) {
+    const file = cardArtFile(card)
+    if (CARD_ART_FALLBACK_CHAIN[file]) return CARD_ART_FALLBACK_CHAIN[file]
+    if (file.startsWith('covers/')) return [CARD_ART_FALLBACK]
+    return []
+  }
+
+  function cardArtFallbackUrl(card, step = 0) {
+    const chain = cardArtFallbackChain(card)
+    const file = chain[Math.min(Math.max(0, Number(step) || 0), Math.max(0, chain.length - 1))]
+    return file ? `${assetBase}/assets/cards/${file}` : ''
+  }
+
+  function cardArtBlurUrl(card) {
+    const file = cardArtFile(card)
+    const blur = CARD_ART_BLUR_BY_FILE[file]
+    return blur ? `${assetBase}/assets/cards/${blur}` : ''
+  }
+
+  function fallbackCardArt(event, card) {
+    const node = event && event.currentTarget
+    if (!node || !node.dataset) return
+    const chain = cardArtFallbackChain(card)
+    const step = Math.max(0, Number(node.dataset.artFallback) || 0)
+    if (step >= chain.length) return
+    node.dataset.artFallback = String(step + 1)
+    node.src = `${assetBase}/assets/cards/${chain[step]}`
+  }
+
+  async function requestJson(path, body, signal) {
     const response = await fetch(`${apiBase}${path}`, {
       method: body === undefined ? 'GET' : 'POST',
       headers: body === undefined ? undefined : { 'content-type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
       cache: 'no-store',
     })
     const data = await response.json().catch(() => null)
@@ -738,6 +715,18 @@ export function createNativeApp(React, options = {}) {
       throw new Error((data && data.error) || `HTTP ${response.status}`)
     }
     return data
+  }
+
+  // Read the error text of a failed stream (SSE) response. The run handlers
+  // below throw it before `readEvents` starts.
+  async function responseError(response) {
+    try {
+      const data = await response.json()
+      if (data && typeof data.error === 'string' && data.error) return data.error
+    } catch {
+      /* not JSON */
+    }
+    return `HTTP ${response.status}`
   }
 
   function readStored(key, fallback = '') {
@@ -827,216 +816,46 @@ export function createNativeApp(React, options = {}) {
     return [session]
   }
 
-  function BrandMark({ className = 'rtn-brand-mark' }) {
+  // The 星图厅 icon set is a single 24-unit line system. Keep the glyphs in
+  // icons.js (also mirrored as standalone SVGs under assets/icons/) and render
+  // them inline so they follow currentColor in every host theme.
+  function StarIcon({ name, className = 'star-icon' } = {}) {
+    const glyph = STAR_ICON_GLYPHS[name]
+    if (!glyph) return null
     return h('svg', {
-      className,
+      className: className ? `star-icon ${className}` : 'star-icon',
       viewBox: '0 0 24 24',
       fill: 'none',
       stroke: 'currentColor',
-      strokeWidth: 1.6,
+      strokeWidth: name === 'dots' ? 3 : 1.7,
       strokeLinecap: 'round',
       strokeLinejoin: 'round',
       'aria-hidden': true,
-    },
-      h('circle', { cx: 12, cy: 13.2, r: 6.4 }),
-      h('circle', { cx: 12, cy: 13.2, r: 2.5 }),
-      h('path', { d: 'M12 4.6v2.2M5.2 17.8l1.8-1M18.8 17.8l-1.8-1' }),
-      h('circle', { cx: 12, cy: 3.8, r: 1.65, fill: 'currentColor', stroke: 'none' }),
-      h('circle', { cx: 4.1, cy: 18.8, r: 1.65, fill: 'currentColor', stroke: 'none' }),
-      h('circle', { cx: 19.9, cy: 18.8, r: 1.65, fill: 'currentColor', stroke: 'none' }),
-    )
+    }, h('path', { d: glyph }))
   }
 
-  function SendIcon() {
-    return h('svg', {
-      viewBox: '0 0 24 24',
-      fill: 'none',
-      stroke: 'currentColor',
-      strokeWidth: 2,
-      strokeLinecap: 'round',
-      strokeLinejoin: 'round',
-      'aria-hidden': true,
-    },
-      h('path', { d: 'M12 19V5M6 11l6-6 6 6' }),
-    )
+  function BrandMark({ className = 'rtn-brand-mark' }) {
+    return h(StarIcon, { name: 'logo', className })
+  }
+
+  function SendIcon({ className = 'star-icon' } = {}) {
+    return h(StarIcon, { name: 'up', className })
   }
 
   function FileIcon({ className = 'ui-icon' } = {}) {
-    return h('svg', {
-      className,
-      viewBox: '0 0 24 24',
-      'aria-hidden': true,
-    },
-      h('path', { d: 'M7 3.5h6.5L18 8v12.5H7z' }),
-      h('path', { d: 'M13.5 3.5V8H18M9.5 12h5M9.5 15h5' }),
-    )
-  }
-
-  function FolderIcon({ className = 'rtn-artifact-glyph' } = {}) {
-    return h('svg', {
-      className,
-      viewBox: '0 0 24 24',
-      fill: 'none',
-      stroke: 'currentColor',
-      strokeWidth: 1.6,
-      strokeLinecap: 'round',
-      strokeLinejoin: 'round',
-      'aria-hidden': true,
-    },
-      h('path', { d: 'M3.4 7.2a2 2 0 0 1 2-2h4l2 2.3h7.2a2 2 0 0 1 2 2v7.7a2 2 0 0 1-2 2H5.4a2 2 0 0 1-2-2z' }),
-    )
+    return h(StarIcon, { name: 'paper', className })
   }
 
   function ArtifactIcon({ className = 'rtn-artifact-glyph' } = {}) {
-    return h('svg', {
-      className,
-      viewBox: '0 0 24 24',
-      fill: 'none',
-      stroke: 'currentColor',
-      strokeWidth: 1.6,
-      strokeLinecap: 'round',
-      strokeLinejoin: 'round',
-      'aria-hidden': true,
-    },
-      h('path', { d: 'M3.7 7.5a2 2 0 0 1 2-2h4.1l1.8 2.1h7a2 2 0 0 1 2 2v7.4a2 2 0 0 1-2 2H5.7a2 2 0 0 1-2-2z' }),
-      h('path', { d: 'M8.6 12.2h7M8.6 15.2h4.7' }),
-    )
-  }
-
-  function DownloadIcon({ className = 'rtn-artifact-glyph' } = {}) {
-    return h('svg', {
-      className,
-      viewBox: '0 0 24 24',
-      fill: 'none',
-      stroke: 'currentColor',
-      strokeWidth: 1.6,
-      strokeLinecap: 'round',
-      strokeLinejoin: 'round',
-      'aria-hidden': true,
-    },
-      h('path', { d: 'M12 4.5v10M7.8 10.6 12 14.8l4.2-4.2M5 19.5h14' }),
-    )
-  }
-
-  function RefreshIcon({ className = 'rtn-artifact-glyph' } = {}) {
-    return h('svg', {
-      className,
-      viewBox: '0 0 24 24',
-      fill: 'none',
-      stroke: 'currentColor',
-      strokeWidth: 1.6,
-      strokeLinecap: 'round',
-      strokeLinejoin: 'round',
-      'aria-hidden': true,
-    },
-      h('path', { d: 'M19.2 8.4A8 8 0 1 0 20 12' }),
-      h('path', { d: 'M19.2 4.2v4.2H15' }),
-    )
-  }
-
-  function CloseIcon({ className = 'rtn-artifact-glyph' } = {}) {
-    return h('svg', {
-      className,
-      viewBox: '0 0 24 24',
-      fill: 'none',
-      stroke: 'currentColor',
-      strokeWidth: 1.7,
-      strokeLinecap: 'round',
-      'aria-hidden': true,
-    },
-      h('path', { d: 'm6.5 6.5 11 11M17.5 6.5l-11 11' }),
-    )
+    return h(StarIcon, { name: 'folder', className })
   }
 
   function OpenFolderIcon({ className = 'rtn-artifact-glyph' } = {}) {
-    return h('svg', {
-      className,
-      viewBox: '0 0 24 24',
-      fill: 'none',
-      stroke: 'currentColor',
-      strokeWidth: 1.6,
-      strokeLinecap: 'round',
-      strokeLinejoin: 'round',
-      'aria-hidden': true,
-    },
-      h('path', { d: 'M3.8 7.6a2 2 0 0 1 2-2h4l1.8 2.1h6.6a2 2 0 0 1 2 2v1.2H6.9L4.2 17.6V7.6Z' }),
-      h('path', { d: 'M6.9 17.6h12.8l1.7-6.7H6.9l-2.7 6.7Z' }),
-    )
+    return h(StarIcon, { name: 'folder', className })
   }
 
   function StopIcon({ className = 'rtn-artifact-glyph' } = {}) {
-    return h('svg', {
-      className,
-      viewBox: '0 0 24 24',
-      fill: 'currentColor',
-      'aria-hidden': true,
-    }, h('rect', { x: 6.5, y: 6.5, width: 11, height: 11, rx: 2.2 }))
-  }
-
-  function CopyIcon({ className = 'rtn-artifact-glyph' } = {}) {
-    return h('svg', {
-      className,
-      viewBox: '0 0 24 24',
-      fill: 'none',
-      stroke: 'currentColor',
-      strokeWidth: 1.6,
-      strokeLinecap: 'round',
-      strokeLinejoin: 'round',
-      'aria-hidden': true,
-    },
-      h('rect', { x: 8.5, y: 8.5, width: 11, height: 11, rx: 2.2 }),
-      h('path', { d: 'M5.5 15.5v-9A2 2 0 0 1 7.5 4.5h9' }),
-    )
-  }
-
-  function GlobeIcon({ className = 'rtn-artifact-glyph' } = {}) {
-    return h('svg', {
-      className,
-      viewBox: '0 0 24 24',
-      fill: 'none',
-      stroke: 'currentColor',
-      strokeWidth: 1.6,
-      strokeLinecap: 'round',
-      strokeLinejoin: 'round',
-      'aria-hidden': true,
-    },
-      h('circle', { cx: 12, cy: 12, r: 8.6 }),
-      h('path', { d: 'M3.6 12h16.8M12 3.4c2.4 2.4 3.5 5.4 3.5 8.6S14.4 18.2 12 20.6C9.6 18.2 8.5 15.2 8.5 12S9.6 5.8 12 3.4Z' }),
-    )
-  }
-
-  function LinkIcon({ className = 'rtn-link-inline-icon' } = {}) {
-    return h('svg', {
-      className,
-      viewBox: '0 0 24 24',
-      fill: 'none',
-      stroke: 'currentColor',
-      strokeWidth: 1.7,
-      strokeLinecap: 'round',
-      strokeLinejoin: 'round',
-      'aria-hidden': true,
-    },
-      h('path', { d: 'M10.3 13.7a4 4 0 0 0 5.7 0l2.8-2.8a4 4 0 0 0-5.7-5.7l-1.4 1.4' }),
-      h('path', { d: 'M13.7 10.3a4 4 0 0 0-5.7 0l-2.8 2.8a4 4 0 0 0 5.7 5.7l1.4-1.4' }),
-    )
-  }
-
-  function formatBytes(value) {
-    const bytes = Number(value) || 0
-    if (bytes < 1024) return `${bytes} B`
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-  }
-
-  function artifactIsImage(name) {
-    return /\.(png|jpe?g|gif|webp|svg)$/iu.test(String(name || ''))
-  }
-
-  function workspaceRelativeParts(relative) {
-    return String(relative || '')
-      .split(/[\\/]+/u)
-      .map((part) => part.trim())
-      .filter(Boolean)
+    return h(StarIcon, { name: 'stop', className })
   }
 
   function PermissionIcon({ value, className = 'rtn-permission-icon' }) {
@@ -1079,21 +898,8 @@ export function createNativeApp(React, options = {}) {
     )
   }
 
-  function UsageIcon() {
-    return h('svg', {
-      className: 'rtn-usage-icon',
-      viewBox: '0 0 24 24',
-      fill: 'none',
-      stroke: 'currentColor',
-      strokeWidth: 1.7,
-      strokeLinecap: 'round',
-      strokeLinejoin: 'round',
-      'aria-hidden': true,
-    },
-      h('ellipse', { cx: 12, cy: 6, rx: 7, ry: 2.5 }),
-      h('path', { d: 'M5 6v6c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5V6' }),
-      h('path', { d: 'M5 12v6c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5v-6' }),
-    )
+  function UsageIcon({ className = 'rtn-usage-icon' } = {}) {
+    return h(StarIcon, { name: 'chart', className })
   }
 
   function CoinIcon() {
@@ -1112,114 +918,32 @@ export function createNativeApp(React, options = {}) {
     )
   }
 
-  function CardsIcon() {
-    return h('svg', {
-      className: 'rtn-side-icon',
-      viewBox: '0 0 24 24',
-      fill: 'none',
-      stroke: 'currentColor',
-      strokeWidth: 1.7,
-      strokeLinecap: 'round',
-      strokeLinejoin: 'round',
-      'aria-hidden': true,
-    },
-      h('rect', { x: 7, y: 3, width: 12, height: 16, rx: 2 }),
-      h('path', { d: 'M4 7v12a2 2 0 0 0 2 2h9' }),
-    )
+  function CardsIcon({ className = 'rtn-side-icon' } = {}) {
+    return h(StarIcon, { name: 'cards', className })
   }
 
-  function SettingsIcon() {
-    return h('svg', {
-      className: 'ui-icon',
-      viewBox: '0 0 24 24',
-      fill: 'none',
-      stroke: 'currentColor',
-      strokeWidth: 1.7,
-      strokeLinecap: 'round',
-      strokeLinejoin: 'round',
-      'aria-hidden': true,
-    },
-      h('path', { d: 'M4 7h5.5M15.5 7H20M4 12h7.5M17.5 12H20M4 17h3.5M11.5 17H20' }),
-      h('path', { d: 'M12.5 5v4M15.5 10v4M9.5 15v4' }),
-    )
+  function SettingsIcon({ className = 'ui-icon' } = {}) {
+    return h(StarIcon, { name: 'gear', className })
   }
 
   function ProjectIcon({ className = 'rtn-side-icon' } = {}) {
-    return h('svg', {
-      className,
-      viewBox: '0 0 24 24',
-      fill: 'none',
-      stroke: 'currentColor',
-      strokeWidth: 1.7,
-      strokeLinecap: 'round',
-      strokeLinejoin: 'round',
-      'aria-hidden': true,
-    },
-      h('circle', { cx: 12, cy: 5.5, r: 2 }),
-      h('circle', { cx: 5.5, cy: 18, r: 2 }),
-      h('circle', { cx: 18.5, cy: 18, r: 2 }),
-      h('path', { d: 'M12 7.5v3.2M10.8 11.2l-4 5.2M13.2 11.2l4 5.2' }),
-    )
+    return h(StarIcon, { name: 'team', className })
   }
 
   function DebateIcon({ className = 'rtn-side-icon' } = {}) {
-    return h('svg', {
-      className,
-      viewBox: '0 0 24 24',
-      fill: 'none',
-      stroke: 'currentColor',
-      strokeWidth: 1.7,
-      strokeLinecap: 'round',
-      strokeLinejoin: 'round',
-      'aria-hidden': true,
-    },
-      h('path', { d: 'M5 4h8.5a2.2 2.2 0 0 1 2.2 2.2v3.2a2.2 2.2 0 0 1-2.2 2.2H9l-2.8 2v-2H5a2.2 2.2 0 0 1-2.2-2.2V6.2A2.2 2.2 0 0 1 5 4Z' }),
-      h('path', { d: 'M10 13.6h8.3a2.2 2.2 0 0 1 2.2 2.2v2.9a2.2 2.2 0 0 1-2.2 2.2h-1v1.7L14.6 21H10a2.2 2.2 0 0 1-2.2-2.2v-2.9A2.2 2.2 0 0 1 10 13.6Z' }),
-    )
+    return h(StarIcon, { name: 'talk', className })
   }
 
-  function PanelIcon() {
-    return h('svg', {
-      className: 'rtn-rail-icon',
-      viewBox: '0 0 24 24',
-      fill: 'none',
-      stroke: 'currentColor',
-      strokeWidth: 1.7,
-      strokeLinecap: 'round',
-      strokeLinejoin: 'round',
-      'aria-hidden': true,
-    },
-      h('rect', { x: 3, y: 4, width: 18, height: 16, rx: 2 }),
-      h('path', { d: 'M9 4v16' }),
-    )
+  function PanelIcon({ className = 'rtn-rail-icon' } = {}) {
+    return h(StarIcon, { name: 'side', className })
   }
 
-  function SearchIcon() {
-    return h('svg', {
-      className: 'rtn-rail-icon',
-      viewBox: '0 0 24 24',
-      fill: 'none',
-      stroke: 'currentColor',
-      strokeWidth: 1.7,
-      strokeLinecap: 'round',
-      strokeLinejoin: 'round',
-      'aria-hidden': true,
-    },
-      h('circle', { cx: 11, cy: 11, r: 6.5 }),
-      h('path', { d: 'm16 16 4.5 4.5' }),
-    )
+  function SearchIcon({ className = 'rtn-rail-icon' } = {}) {
+    return h(StarIcon, { name: 'search', className })
   }
 
-  function PlusIcon() {
-    return h('svg', {
-      className: 'rtn-debate-plus',
-      viewBox: '0 0 24 24',
-      fill: 'none',
-      stroke: 'currentColor',
-      strokeWidth: 2,
-      strokeLinecap: 'round',
-      'aria-hidden': true,
-    }, h('path', { d: 'M12 5v14M5 12h14' }))
+  function PlusIcon({ className = 'rtn-debate-plus' } = {}) {
+    return h(StarIcon, { name: 'add', className })
   }
 
   function ChevronIcon() {
@@ -1272,7 +996,7 @@ export function createNativeApp(React, options = {}) {
         href: url || '#',
         target: url ? '_blank' : undefined,
         rel: url ? 'noopener noreferrer' : undefined,
-        title: url ? `在右侧预览栏打开网页：${url}` : `在右侧预览栏打开文件：${token.target}`,
+        title: url ? `在 Harness 浏览器中打开网页：${url}` : `用 Harness 原生预览打开文件：${token.target}`,
         'data-link-kind': token.kind,
         'data-link-source': token.source,
         onClick: (event) => {
@@ -1292,7 +1016,7 @@ export function createNativeApp(React, options = {}) {
 
   /** Minimal markdown renderer for model answers; URLs and file paths become anchors. */
   function Markdown({ text }) {
-    const rawToolMarkup = looksLikeRawToolMarkup(text)
+    const rawToolMarkup = useMemo(() => looksLikeRawToolMarkup(text), [text])
     const linkContext = useContext(LinkContext)
     const openLink = linkContext && typeof linkContext.openLink === 'function' ? linkContext.openLink : null
     const nodes = useMemo(() => {
@@ -1625,7 +1349,13 @@ export function createNativeApp(React, options = {}) {
       const selected = new Set(Array.isArray(draft.skillIds) ? draft.skillIds : [])
       const form = h('div', { className: 'rtn-card-editor' },
         h('div', { className: 'rtn-card-preview' },
-          h('img', { src: cardArtUrl(draft), alt: '', draggable: false }),
+        h('img', {
+          src: cardArtUrl(draft),
+          alt: '',
+          draggable: false,
+          decoding: 'async',
+          onError: (event) => fallbackCardArt(event, draft),
+        }),
         ),
         h('div', { className: 'rtn-card-form' },
           h('label', { className: 'rtn-field' },
@@ -1704,12 +1434,12 @@ export function createNativeApp(React, options = {}) {
             h('span', { className: 'rtn-dialog-spacer' }),
             h('button', {
               type: 'button',
-              className: 'rtn-button',
+              className: 'rtn-button rtn-card-back',
               onClick: () => {
                 setDraft(null)
                 setError('')
               },
-            }, '返回'),
+            }, h(StarIcon, { name: 'back', className: 'rtn-back-icon' }), '返回'),
             h('button', { type: 'button', className: 'rtn-button primary', onClick: saveDraft }, '保存'),
           ),
         ),
@@ -1730,7 +1460,13 @@ export function createNativeApp(React, options = {}) {
         onClick: () => openCard(card),
       },
         h('div', { className: 'rtn-card-tile-art' },
-          h('img', { src: cardArtUrl(card), alt: '', draggable: false }),
+        h('img', {
+          src: cardArtUrl(card),
+          alt: '',
+          draggable: false,
+          decoding: 'async',
+          onError: (event) => fallbackCardArt(event, card),
+        }),
         ),
         h('div', { className: 'rtn-card-tile-meta' },
           h('strong', null, card.name),
@@ -1776,6 +1512,9 @@ export function createNativeApp(React, options = {}) {
     const [pendingDeckId, setPendingDeckId] = useState('')
     const [skillPickerOpen, setSkillPickerOpen] = useState(false)
     const [skillPickerPos, setSkillPickerPos] = useState(null)
+    const [coverPickerOpen, setCoverPickerOpen] = useState(false)
+    const [coverPickerStart, setCoverPickerStart] = useState('')
+    const [coverPickerDirtyStart, setCoverPickerDirtyStart] = useState(false)
     const [deckIndex, setDeckIndex] = useState(() => (
       cards.length
         ? Math.min(Math.max(0, Number(initialDeckIndex) || 0), cards.length - 1)
@@ -1784,6 +1523,7 @@ export function createNativeApp(React, options = {}) {
     const dragRef = useRef(null)
     const suppressClickRef = useRef(false)
     const skillFieldRef = useRef(null)
+    const coverPickerRef = useRef(null)
 
     const editingNew = Boolean(draft && !cards.some((card) => card.id === draft.id))
 
@@ -1808,18 +1548,55 @@ export function createNativeApp(React, options = {}) {
       setDeckIndex((current) => (current + delta + cards.length) % cards.length)
     }
 
+    const resetCoverPicker = () => {
+      setCoverPickerOpen(false)
+      setCoverPickerStart('')
+      setCoverPickerDirtyStart(false)
+    }
+
     const closeEditor = () => {
       setDraft(null)
       setDirty(false)
       setConfirmLeave(false)
       setSkillPickerOpen(false)
       setSkillPickerPos(null)
+      resetCoverPicker()
       setError('')
+    }
+
+    const openCoverPicker = () => {
+      if (!draft || isPresetCardId(draft.id)) return
+      setCoverPickerStart(draft.coverId || '')
+      setCoverPickerDirtyStart(dirty)
+      setSkillPickerOpen(false)
+      setSkillPickerPos(null)
+      setCoverPickerOpen(true)
+    }
+
+    const chooseCover = (coverId) => {
+      if (!draft || isPresetCardId(draft.id) || !isStarCoverId(coverId)) return
+      if ((draft.coverId || '') === coverId) return
+      setDraft((current) => (current ? { ...current, coverId } : current))
+      setDirty(coverId !== coverPickerStart ? true : coverPickerDirtyStart)
+    }
+
+    const cancelCoverPicker = () => {
+      setDraft((current) => (current ? { ...current, coverId: coverPickerStart } : current))
+      setDirty(coverPickerDirtyStart)
+      setCoverPickerOpen(false)
+    }
+
+    const finishCoverPicker = () => {
+      setCoverPickerOpen(false)
     }
 
     const requestCloseEditor = () => {
       setSkillPickerOpen(false)
       setSkillPickerPos(null)
+      if (coverPickerOpen) {
+        cancelCoverPicker()
+        return
+      }
       if (confirmLeave) {
         setConfirmLeave(false)
         return
@@ -1836,6 +1613,7 @@ export function createNativeApp(React, options = {}) {
       setConfirmLeave(false)
       setSkillPickerOpen(false)
       setSkillPickerPos(null)
+      resetCoverPicker()
       setDraft({
         ...card,
         skillIds: Array.isArray(card.skillIds) ? [...card.skillIds] : [],
@@ -1851,7 +1629,11 @@ export function createNativeApp(React, options = {}) {
       setPickerOpen(false)
       setSkillPickerOpen(false)
       setSkillPickerPos(null)
-      setDraft(createCard({ name: '新成员', prompt: '' }))
+      resetCoverPicker()
+      // A new custom card starts with a random star cover and an empty bottom
+      // name: no placeholder or auto-generated English name is shown.
+      const fresh = createCard({ name: '新成员', prompt: '' })
+      setDraft({ ...fresh, name: '' })
       setTitleAuto(true)
       setOutputsAuto(true)
       setDirty(false)
@@ -1918,6 +1700,7 @@ export function createNativeApp(React, options = {}) {
       setConfirmLeave(false)
       setSkillPickerOpen(false)
       setSkillPickerPos(null)
+      resetCoverPicker()
       setError('')
     }
 
@@ -1989,6 +1772,12 @@ export function createNativeApp(React, options = {}) {
           setConfirmLeave(false)
           return
         }
+        if (coverPickerOpen) {
+          setDraft((current) => (current ? { ...current, coverId: coverPickerStart } : current))
+          setDirty(coverPickerDirtyStart)
+          setCoverPickerOpen(false)
+          return
+        }
         if (pickerOpen) {
           setPickerOpen(false)
           return
@@ -2006,7 +1795,19 @@ export function createNativeApp(React, options = {}) {
       }
       document.addEventListener('keydown', onKeyDown)
       return () => document.removeEventListener('keydown', onKeyDown)
-    }, [confirmLeave, pickerOpen, skillPickerOpen, draft, dirty, onClose, modalOpen])
+    }, [confirmLeave, coverPickerOpen, coverPickerStart, coverPickerDirtyStart, pickerOpen, skillPickerOpen, draft, dirty, onClose, modalOpen])
+
+    useEffect(() => {
+      if (!coverPickerOpen) return undefined
+      const frame = requestAnimationFrame(() => {
+        const root = coverPickerRef.current
+        const target = root?.querySelector('.card-cover-option.is-current')
+          || root?.querySelector('.card-cover-option')
+          || root?.querySelector('.card-cover-picker-close')
+        target?.focus?.()
+      })
+      return () => cancelAnimationFrame(frame)
+    }, [coverPickerOpen])
 
     useEffect(() => {
       if (!skillPickerOpen) return undefined
@@ -2167,9 +1968,11 @@ export function createNativeApp(React, options = {}) {
                 const metric = deckCardStyle(index)
                 const art = cardArtUrl(card)
                 const isFallback = art.includes('member-back.svg')
+                const starCover = starCoverOf(card)
+                const faceName = cardNamePresentation(card.name)
                 return h('button', {
                   type: 'button',
-                  className: metric.className,
+                  className: `${metric.className}${starCover ? ' is-star-cover' : ''}`,
                   key: card.id,
                   style: metric.style,
                   title: metric.center ? '点击编辑成员卡' : `点击把「${card.name || ''}」移到中间`,
@@ -2183,9 +1986,23 @@ export function createNativeApp(React, options = {}) {
                     }
                     openCard(card)
                   },
-                },
-                  h('img', { className: 'deck-card-img', src: art, alt: '', draggable: false }),
-                  h('span', { className: 'deck-card-chip' }, card.name),
+                }, 
+                  h('img', {
+                    className: 'deck-card-img',
+                    src: art,
+                    alt: '',
+                    draggable: false,
+                    decoding: 'async',
+                    onError: (event) => fallbackCardArt(event, card),
+                  }),
+                  starCover
+                    ? (faceName.text
+                      ? h('span', {
+                        className: `card-cover-name is-${faceName.fit}`,
+                        title: card.name,
+                      }, faceName.text)
+                      : null)
+                    : h('span', { className: 'deck-card-chip' }, card.name),
                   isFallback
                     ? h('span', { className: 'deck-card-fallback' },
                       card.title ? h('span', { className: 'deck-card-fallback-title' }, card.title) : null,
@@ -2235,6 +2052,11 @@ export function createNativeApp(React, options = {}) {
       const pickerSkills = [...pickerById.values()]
       const maxSkills = CARD_LIMITS.skillsPerCard || 3
       const art = cardArtUrl(draft)
+      const artFallback = cardArtFallbackUrl(draft)
+      const blurArt = cardArtBlurUrl(draft)
+      const starCover = starCoverOf(draft)
+      const faceName = cardNamePresentation(draft.name)
+      const canSwapCover = !isPresetCardId(draft.id)
       const skillPopover = skillPickerOpen
         ? h('div', {
           className: 'card-skill-popover',
@@ -2285,9 +2107,75 @@ export function createNativeApp(React, options = {}) {
           ),
         )
         : null
+      const coverPicker = coverPickerOpen
+        ? h('div', {
+          className: 'card-cover-picker',
+          onClick: (event) => {
+            if (event.target === event.currentTarget) cancelCoverPicker()
+          },
+        },
+          h('div', {
+            className: 'card-cover-panel',
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-label': '更换封面',
+            ref: coverPickerRef,
+          },
+            h('div', { className: 'card-cover-head' },
+              h('div', null,
+                h('h3', { className: 'card-cover-title' }, '更换封面'),
+                h('p', { className: 'card-cover-hint' }, '点击缩略图即时预览；保存成员卡后生效。取消不会应用本次换图。'),
+              ),
+              h('button', {
+                type: 'button',
+                className: 'card-cover-picker-close',
+                title: '取消换封面',
+                'aria-label': '取消换封面',
+                onClick: cancelCoverPicker,
+              }, '×'),
+            ),
+            !starCover
+              ? h('p', { className: 'card-cover-old-note' }, '这张卡当前使用旧封面；任选一款星图封面后保存即可切换。')
+              : null,
+            h('div', { className: 'card-cover-grid', role: 'group', 'aria-label': '五款星图封面' },
+              ...STAR_COVERS.map((cover) => {
+                const current = (draft.coverId || '') === cover.id
+                return h('button', {
+                  type: 'button',
+                  key: cover.id,
+                  className: `card-cover-option${current ? ' is-current' : ''}`,
+                  'aria-label': `${cover.label}${current ? '（当前）' : ''}`,
+                  'aria-pressed': current,
+                  onClick: () => chooseCover(cover.id),
+                },
+                  h('span', { className: 'card-cover-thumb' },
+                    h('img', {
+                      src: cardArtUrl({ coverId: cover.id }),
+                      alt: '',
+                      draggable: false,
+                      decoding: 'async',
+                      onError: (event) => fallbackCardArt(event, { coverId: cover.id }),
+                    }),
+                    current ? h('span', { className: 'card-cover-current' }, '当前') : null,
+                  ),
+                  h('span', { className: 'card-cover-label' }, cover.label),
+                )
+              }),
+            ),
+            h('div', { className: 'card-cover-actions' },
+              h('button', { type: 'button', className: 'card-cover-cancel', onClick: cancelCoverPicker }, '取消'),
+              h('button', { type: 'button', className: 'card-cover-done', onClick: finishCoverPicker }, '完成'),
+            ),
+          ),
+        )
+        : null
       editorView = h('div', {
-        className: 'card-editor',
-        style: { '--card-art': `url("${art}")` },
+        className: `card-editor${blurArt ? ' has-prebblur' : ''}`,
+        style: {
+          '--card-art': blurArt
+            ? `url("${blurArt}")`
+            : (artFallback ? `url("${art}"), url("${artFallback}")` : `url("${art}")`),
+        },
         onClick: (event) => {
           if (event.target === event.currentTarget) requestCloseEditor()
         },
@@ -2306,9 +2194,33 @@ export function createNativeApp(React, options = {}) {
             onClick: requestCloseEditor,
           }, '×'),
           h('div', { className: 'card-editor-visual' },
-            h('div', { className: 'card-editor-card' },
-              h('img', { src: art, alt: '', draggable: false }),
-              h('span', { className: 'card-editor-name' }, draft.name.trim() || '未命名成员'),
+            h('div', { className: `card-editor-card${starCover ? ' is-star-cover' : ''}` },
+              h('img', {
+                src: art,
+                alt: '',
+                draggable: false,
+                decoding: 'async',
+                onError: (event) => fallbackCardArt(event, draft),
+              }),
+              canSwapCover
+                ? h('button', {
+                  type: 'button',
+                  className: 'card-cover-swap',
+                  title: '更换封面',
+                  'aria-label': '更换封面',
+                  'aria-haspopup': 'dialog',
+                  'aria-expanded': coverPickerOpen,
+                  onClick: openCoverPicker,
+                }, h(StarIcon, { name: 'cards', className: 'card-cover-swap-icon' }))
+                : null,
+              starCover
+                ? (faceName.text
+                  ? h('span', {
+                    className: `card-cover-name is-${faceName.fit}`,
+                    title: draft.name,
+                  }, faceName.text)
+                  : null)
+                : h('span', { className: 'card-editor-name' }, draft.name.trim() || '未命名成员'),
             ),
             h('div', { className: 'card-editor-caption' },
               h('span', {
@@ -2441,6 +2353,7 @@ export function createNativeApp(React, options = {}) {
             )
             : null,
         ),
+        coverPicker,
         skillPopover,
       )
     }
@@ -2872,11 +2785,11 @@ export function createNativeApp(React, options = {}) {
           ),
           h('button', {
             type: 'button',
-            className: 'ghost',
+            className: 'ghost mini rtn-dialog-close',
             disabled: saving,
             onClick: onClose,
             'aria-label': '关闭 skill管理',
-          }, '关闭'),
+          }, h(StarIcon, { name: 'close', className: 'rtn-icon-button-glyph' })),
         ),
         h('div', { className: 'dialog-body skill-manager-body' },
           h('div', { className: 'skill-manager-toolbar' },
@@ -3215,6 +3128,10 @@ export function createNativeApp(React, options = {}) {
     const [footNote, setFootNote] = useState('')
 
     const patchRow = (id, field, value) => {
+      if (field === 'endpoint') {
+        setRowNote(id, '')
+        setModels((current) => ({ ...current, [id]: [] }))
+      }
       setRows((current) => current.map((row) => (row.id === id ? { ...row, [field]: value } : row)))
       setDirty(true)
     }
@@ -3233,6 +3150,7 @@ export function createNativeApp(React, options = {}) {
       setNotes((current) => ({ ...current, [key]: text || '' }))
     }
 
+    const changedEndpoint = (row) => row.id && row.endpoint.trim() !== providers.find((provider) => provider.id === row.id)?.endpoint
     const saveRow = async (row, isDraft) => {
       if (busyKey) return
       const key = isDraft ? 'draft' : row.id
@@ -3249,6 +3167,10 @@ export function createNativeApp(React, options = {}) {
           model: row.model.trim(),
         }
         if (row.keyInput.trim()) payload.key = row.keyInput.trim()
+        else if (!isDraft && changedEndpoint(row) && row.hasKey) {
+          if (!window.confirm('更换接口后旧 Key 不会沿用。确认清空已保存的 Key 并修改接口？取消后可输入新 Key。')) return
+          payload.key = ''
+        }
         if (isDraft) {
           const data = await requestJson('/api/providers/add', payload)
           const added = (data.providers || []).find((provider) => provider.id === data.added)
@@ -3317,7 +3239,7 @@ export function createNativeApp(React, options = {}) {
       setRowNote(key, '拉取中…')
       try {
         const data = await requestJson('/api/models', {
-          ...(row.id ? { id: row.id } : {}),
+          ...(row.id && !changedEndpoint(row) ? { id: row.id } : {}),
           endpoint: row.endpoint.trim(),
           key: row.keyInput.trim(),
         })
@@ -3387,6 +3309,10 @@ export function createNativeApp(React, options = {}) {
     useEffect(() => {
       const onKeyDown = (event) => {
         if (event.key !== 'Escape') return
+        event.preventDefault()
+        // This dialog sits above the onboarding tour. Do not let the same
+        // Escape keydown bubble up and dismiss the paused tour as well.
+        event.stopPropagation()
         requestClose()
       }
       document.addEventListener('keydown', onKeyDown)
@@ -3400,8 +3326,9 @@ export function createNativeApp(React, options = {}) {
       const disabled = Boolean(busyKey)
       const keyPlaceholder = isDraft
         ? '粘贴 API Key（可留空）'
-        : (row.hasKey ? `已存 ${row.keyHint || '***'}，留空不改` : '粘贴 API Key')
-      const pendingKey = Boolean(row.keyInput && row.keyInput.trim())
+        : (row.hasKey && changedEndpoint(row) ? '请重新填写 Key，留空需确认清除'
+          : (row.hasKey ? `已存 ${row.keyHint || '***'}，留空不改` : '粘贴 API Key'))
+      const pendingKey = Boolean((row.keyInput && row.keyInput.trim()) || changedEndpoint(row))
       const pillText = isDraft ? '待添加' : (pendingKey ? '待保存' : (row.hasKey ? '已配置' : '未配置'))
       const pillOk = !isDraft && !pendingKey && row.hasKey
       return h('div', { className: 'seat', key },
@@ -3476,7 +3403,7 @@ export function createNativeApp(React, options = {}) {
             disabled,
             onClick: () => saveRow(row, isDraft),
           }, busyKey === key ? (isDraft ? '添加中…' : '保存中…') : (isDraft ? '保存并添加' : '保存')),
-          h('span', { className: 'note' }, notes[key] || ''),
+          h('span', { className: 'note' }, notes[key] || (changedEndpoint(row) && row.hasKey ? '接口已更换，请重填 Key 或确认清空。' : '')),
         ),
       )
     }
@@ -3494,7 +3421,16 @@ export function createNativeApp(React, options = {}) {
         'aria-label': '设置',
       },
         h('aside', { className: 'settings-nav' },
-          h('div', { className: 'settings-nav-title' }, '设置'),
+          h('div', { className: 'settings-nav-head' },
+            h('div', { className: 'settings-nav-title' }, '设置'),
+            h('button', {
+              type: 'button',
+              className: 'settings-nav-close',
+              title: '关闭设置',
+              'aria-label': '关闭设置',
+              onClick: requestClose,
+            }, h(StarIcon, { name: 'close', className: 'rtn-icon-button-glyph' })),
+          ),
           h('button', { type: 'button', className: 'settings-nav-item active' }, 'API 设置'),
         ),
         h('div', { className: 'settings-content' },
@@ -3678,7 +3614,7 @@ export function createNativeApp(React, options = {}) {
                 placeholder: isDebate ? '辩论会名' : '会话名',
                 onChange: (event) => setTitle(event.target.value),
                 onKeyDown: (event) => {
-                  if (event.key === 'Enter' && !event.isComposing) {
+                  if (event.key === 'Enter' && !isComposing(event)) {
                     event.preventDefault()
                     start()
                   }
@@ -3768,7 +3704,7 @@ export function createNativeApp(React, options = {}) {
                 placeholder: '课题名',
                 onChange: (event) => setTitle(event.target.value),
                 onKeyDown: (event) => {
-                  if (event.key === 'Enter' && !event.isComposing) {
+                  if (event.key === 'Enter' && !isComposing(event)) {
                     event.preventDefault()
                     save()
                   }
@@ -4540,7 +4476,7 @@ export function createNativeApp(React, options = {}) {
             title: '关闭',
             'aria-label': '关闭',
             onClick: onClose,
-          }, '×'),
+          }, h(StarIcon, { name: 'close', className: 'rtn-icon-button-glyph' })),
         ),
         h('div', { className: 'rtn-search-body' },
           h('input', {
@@ -4586,25 +4522,45 @@ export function createNativeApp(React, options = {}) {
     const [skillManagerOpen, setSkillManagerOpen] = useState(false)
     const [cardLibraryOpen, setCardLibraryOpen] = useState(false)
     const [settingsOpen, setSettingsOpen] = useState(false)
+    // 0.2.28: the guide is a first-open-only welcome. A fresh install (no
+    // `ai-roundtable:onboarding:v1=done` marker) opens it automatically once;
+    // closing/skipping marks it seen. There is no settings/menu entry anymore.
+    const [onboardingOpen, setOnboardingOpen] = useState(() => shouldShowOnboarding(storage))
     const [sessionSettingsOpen, setSessionSettingsOpen] = useState(false)
     const [createArchitecture, setCreateArchitecture] = useState('')
     const [sessionMenuId, setSessionMenuId] = useState('')
+    const [topMenuOpen, setTopMenuOpen] = useState(false)
     const [deleteSessionId, setDeleteSessionId] = useState('')
     const [renameSessionId, setRenameSessionId] = useState('')
     const [gearMenuOpen, setGearMenuOpen] = useState(false)
     const [searchOpen, setSearchOpen] = useState(false)
     const [sidebarOpen, setSidebarOpen] = useState(() => readStored(SIDEBAR_KEY) !== 'closed')
+    const [themeMode, setThemeMode] = useState(() => {
+      const stored = readStored(THEME_KEY)
+      return stored === 'dark' || stored === 'light' ? stored : ''
+    })
     const [debatesOpen, setDebatesOpen] = useState(() => readStored(DEBATE_KEY) !== 'closed')
     const [providers, setProviders] = useState([])
     const [booted, setBooted] = useState(false)
     const [activeId, setActiveId] = useState(() => {
-      const list = loadSessions(storage)
+      const list = initialRef.current
       const wanted = readStored(ACTIVE_KEY)
       return list.some((session) => session.id === wanted) ? wanted : (list[0]?.id || '')
     })
     const activeIdRef = useRef(activeId)
-    const [input, setInput] = useState('')
-    const [attachments, setAttachments] = useState([])
+    // Drafts live only for this mount. Late file reads always update the
+    // original draft, even after changing sessions or deleting that draft.
+    const drafts = useRef(new Map())
+    const [, redrawDraft] = useState(0)
+    const draft = draftFor(drafts.current, activeId)
+    const { input, attachments, error } = draft
+    const updateDraft = (patch) => {
+      Object.assign(draft, patch)
+      if (mounted.current && draft === drafts.current.get(activeIdRef.current)) redrawDraft((n) => n + 1)
+    }
+    const setInput = (input) => updateDraft({ input })
+    const setAttachments = (next) => updateDraft({ attachments: typeof next === 'function' ? next(draft.attachments) : next })
+    const setError = (error) => updateDraft({ error })
     const [dragActive, setDragActive] = useState(false)
     const [imagePreview, setImagePreview] = useState(null)
     const [historyActive, setHistoryActive] = useState(-1)
@@ -4621,25 +4577,22 @@ export function createNativeApp(React, options = {}) {
     const [tracePos, setTracePos] = useState(null)
     const [thinkingOpen, setThinkingOpen] = useState(false)
     const [thinkingRows, setThinkingRows] = useState(() => ({}))
+    // 0.2.21: the custom artifact drawer is gone. The top-bar artifact button
+    // opens a small list of the current roundtable session's files; a file row
+    // hands its absolute path to Harness's native document preview.
     const [artifactOpen, setArtifactOpen] = useState(false)
-    const [artifactScope, setArtifactScope] = useState('session')
-    const [artifactPath, setArtifactPath] = useState('')
-    const [artifactData, setArtifactData] = useState(null)
+    const [artifactBusy, setArtifactBusy] = useState(false)
     const [artifactLoading, setArtifactLoading] = useState(false)
+    const [artifactEntries, setArtifactEntries] = useState([])
+    const [artifactDir, setArtifactDir] = useState('')
+    const [artifactRoot, setArtifactRoot] = useState('')
     const [artifactError, setArtifactError] = useState('')
-    const [artifactPreview, setArtifactPreview] = useState(null)
-    const [artifactPreviewLoading, setArtifactPreviewLoading] = useState(false)
-    const [artifactRefreshKey, setArtifactRefreshKey] = useState(0)
-    const [artifactAddress, setArtifactAddress] = useState('')
-    const [artifactAddressDraft, setArtifactAddressDraft] = useState('')
-    const [artifactCopied, setArtifactCopied] = useState(false)
-    const [artifactUrlNonce, setArtifactUrlNonce] = useState(0)
-    const [artifactUrlFailed, setArtifactUrlFailed] = useState(false)
-    const [artifactTempOpen, setArtifactTempOpen] = useState(false)
-    const [artifactLinksOpen, setArtifactLinksOpen] = useState(true)
-    const [stopping, setStopping] = useState(false)
+    const artifactRequestRef = useRef(0)
+    // 0.2.26: brief confirmation shown while a running project accepts mid-run
+    // guidance; cleared when the run ends or a new round starts.
+    const [guidanceNotice, setGuidanceNotice] = useState('')
     const [clockNow, setClockNow] = useState(() => Date.now())
-    const [error, setError] = useState('')
+    const [storageFailed, setStorageFailed] = useState(false)
     const [stick, setStick] = useState(true)
     const stickRef = useRef(true)
     const [usagePopup, setUsagePopup] = useState(null)
@@ -4653,18 +4606,49 @@ export function createNativeApp(React, options = {}) {
     const historyRailRef = useRef(null)
     const historyScrollerRef = useRef(null)
     const appRef = useRef(null)
+    const effectiveThemeIsDark = () => {
+      if (themeMode === 'dark') return true
+      if (themeMode === 'light') return false
+      try {
+        const node = appRef.current?.querySelector?.('.rtn-main') || appRef.current
+        const raw = node && typeof getComputedStyle === 'function'
+          ? getComputedStyle(node).backgroundColor
+          : ''
+        const rgb = /rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)/u.exec(raw || '')
+        if (rgb) {
+          const luminance = 0.2126 * Number(rgb[1]) + 0.7152 * Number(rgb[2]) + 0.0722 * Number(rgb[3])
+          return luminance < 128
+        }
+      } catch {
+        /* fall through to the system preference */
+      }
+      return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-color-scheme: dark)').matches
+        : false
+    }
+    const toggleTheme = () => {
+      const next = effectiveThemeIsDark() ? 'light' : 'dark'
+      writeStored(THEME_KEY, next)
+      setThemeMode(next)
+    }
     const traceButtonRef = useRef(null)
     const usagePopoverRef = useRef(null)
-    const taskFlushRef = useRef(0)
+    const pendingPaint = useRef(null)
     const cardDeckIndexRef = useRef(0)
     const titleJobsRef = useRef(new Set())
     const runsRef = useRef(new Map())
-    const stopTimerRef = useRef(0)
-    const copyTimerRef = useRef(0)
-    const previewRequestRef = useRef(0)
+    const stopTimers = useRef(new Map())
+    const mounted = useRef(true)
+    useLayoutEffect(() => {
+      mounted.current = true
+      return () => {
+        mounted.current = false
+        artifactRequestRef.current += 1
+        clearTimeout(pendingPaint.current)
+        pendingPaint.current = null
+      }
+    }, [])
     const openLinkRef = useRef(null)
-    const artifactPreviewRef = useRef(null)
-    artifactPreviewRef.current = artifactPreview
 
     // Keep the live elapsed timer ticking while any round is still running,
     // including a round rehydrated from storage after a remount.
@@ -4690,6 +4674,7 @@ export function createNativeApp(React, options = {}) {
     useEffect(() => {
       setHistoryActive(-1)
       setHistoryHover(null)
+      setImagePreview(null)
     }, [activeId])
 
     useEffect(() => {
@@ -4709,9 +4694,21 @@ export function createNativeApp(React, options = {}) {
     }, [])
 
     const bump = useCallback((save = false) => {
-      if (save) saveSessions(storage, sessionsRef.current)
+      // Unmounted streams can still finish on the server. They must never
+      // overwrite a newer panel's history with their old in-memory snapshot.
+      if (!mounted.current) return
+      clearTimeout(pendingPaint.current)
+      pendingPaint.current = null
+      if (save) setStorageFailed(!saveSessions(storage, sessionsRef.current))
       setSessions([...sessionsRef.current])
     }, [storage])
+
+    // Coalesce token updates across seats, preserving the final trailing update.
+    // A structural event paints immediately. Inactive sessions render on selection.
+    const paintStream = () => {
+      if (!mounted.current || pendingPaint.current !== null || session?.id !== activeIdRef.current) return
+      pendingPaint.current = setTimeout(() => bump(false), 50)
+    }
 
     // A panel remount must not orphan a server-side run. Any round that was
     // live when this mount started has no in-memory stream, so ask the backend
@@ -4720,7 +4717,14 @@ export function createNativeApp(React, options = {}) {
       const targets = []
       for (const item of sessionsRef.current) {
         for (const round of item.rounds || []) {
-          if (round.running === true && round.runId) targets.push(round)
+          if (!roundIsRunning(round)) continue
+          if (round.runId) {
+            round.running = true
+            targets.push(round)
+          } else {
+            recoverInterrupted(round)
+            bump(true)
+          }
         }
       }
       if (!targets.length) return undefined
@@ -4734,54 +4738,30 @@ export function createNativeApp(React, options = {}) {
           const run = [...runsRef.current.values()].find((item) => item.round === round)
           if (run) continue
           try {
-            const response = await fetch(`${apiBase}/api/runs/status?runId=${encodeURIComponent(round.runId)}`)
+            const response = await fetch(`${apiBase}/api/runs/status?runId=${encodeURIComponent(round.runId)}`, { cache: 'no-store' })
             if (!response.ok) {
               activeAny = true
               continue
             }
             const data = await response.json()
+            if (cancelled || !round.running || [...runsRef.current.values()].some((item) => item.round === round)) continue
             if (!data || data.ok !== true) {
               activeAny = true
               continue
             }
             if (data.active) {
               activeAny = true
-              if (data.checkpoint && applyLiveCheckpointToRound(round, data.checkpoint)) bump(true)
+              if (data.checkpoint?.architecture === 'debate') {
+                replayDebate(round, data.checkpoint, true)
+                bump(false)
+              } else if (data.checkpoint && applyLiveCheckpointToRound(round, data.checkpoint)) bump(true)
               continue
             }
-            let handled = false
-            if (data.checkpoint && typeof data.checkpoint === 'object') {
-              handled = applyCheckpointToRound(round, data.checkpoint, Date.now())
-            }
-            if (!handled) {
-              const now = Date.now()
-              const elapsed = elapsedOfRound(round, now)
-              round.running = false
-              round.runStartedAt = 0
-              round.endedAt = now
-              round.elapsedMs = elapsed
-              round.stopped = true
-              if (round.project && typeof round.project === 'object') {
-                round.project.stopped = true
-                round.project.phase = 'done'
-                round.project.final = {
-                  text: '',
-                  ok: false,
-                  error: '页面刷新或连接中断，本轮已停止。',
-                  aborted: true,
-                  stopped: true,
-                  failure: null,
-                  ms: 0,
-                  usage: null,
-                  context: null,
-                  status: 'done',
-                }
-              } else {
-                round.error = '页面刷新或连接中断，本轮已停止。'
-              }
-            }
+            clearTimeout(stopTimers.current.get(round))
+            stopTimers.current.delete(round)
+            if (data.checkpoint?.architecture === 'debate') replayDebate(round, data.checkpoint)
+            else if (!data.checkpoint || !applyCheckpointToRound(round, data.checkpoint)) recoverInterrupted(round)
             bump(true)
-            setArtifactRefreshKey((value) => value + 1)
           } catch {
             activeAny = true
           }
@@ -4873,7 +4853,7 @@ export function createNativeApp(React, options = {}) {
       activeIdRef.current = id
       setActiveId(id)
       writeStored(ACTIVE_KEY, id)
-      setError('')
+      if (typeof window !== 'undefined' && window.innerWidth <= 720) setSidebarOpen(false)
     }
 
     useEffect(() => {
@@ -4902,6 +4882,25 @@ export function createNativeApp(React, options = {}) {
         document.removeEventListener('keydown', onKeyDown)
       }
     }, [sessionMenuId])
+
+    useEffect(() => {
+      if (!topMenuOpen) return undefined
+      const onPointerDown = (event) => {
+        if (event.target && event.target.closest) {
+          if (event.target.closest('.rtn-top-more') || event.target.closest('.rtn-top-menu')) return
+        }
+        setTopMenuOpen(false)
+      }
+      const onKeyDown = (event) => {
+        if (event.key === 'Escape') setTopMenuOpen(false)
+      }
+      document.addEventListener('pointerdown', onPointerDown)
+      document.addEventListener('keydown', onKeyDown)
+      return () => {
+        document.removeEventListener('pointerdown', onPointerDown)
+        document.removeEventListener('keydown', onKeyDown)
+      }
+    }, [topMenuOpen])
 
     useEffect(() => {
       if (!attachMenuOpen) return undefined
@@ -5132,15 +5131,17 @@ export function createNativeApp(React, options = {}) {
     }, [input])
 
     useEffect(() => {
-      previewRequestRef.current += 1
       setUsagePopup(null)
       setUsagePos(null)
       setApproxTip(null)
+      setArtifactBusy(false)
+      artifactRequestRef.current += 1
       setArtifactOpen(false)
-      setArtifactPreview(null)
-      setArtifactPreviewLoading(false)
-      setArtifactAddress('')
-      setArtifactTempOpen(false)
+      setArtifactLoading(false)
+      setArtifactEntries([])
+      setArtifactDir('')
+      setArtifactRoot('')
+      setArtifactError('')
     }, [activeId])
 
     const closeUsage = useCallback(() => {
@@ -5171,6 +5172,12 @@ export function createNativeApp(React, options = {}) {
       setSettingsOpen(true)
     }
 
+    const closeOnboarding = (after) => {
+      markOnboardingSeen(storage)
+      setOnboardingOpen(false)
+      if (typeof after === 'function') after()
+    }
+
     const applyProviders = (nextRows) => {
       setProviders(nextRows)
       const availableIds = nextRows.map((row) => row.id)
@@ -5195,7 +5202,7 @@ export function createNativeApp(React, options = {}) {
     const saveSessionSettings = (patch) => {
       const target = sessionsRef.current.find((item) => item.id === activeIdRef.current)
         || sessionsRef.current[0]
-      if (!target) return false
+      if (!target || target.rounds.some(roundIsRunning)) return false
       Object.assign(target, patch)
       bump(true)
       return true
@@ -5233,6 +5240,7 @@ export function createNativeApp(React, options = {}) {
           leadSeatId: seats[0] || '',
         })]
       }
+      drafts.current.delete(id)
       sessionsRef.current = remaining
       setSessionMenuId('')
       setDeleteSessionId('')
@@ -5338,305 +5346,163 @@ export function createNativeApp(React, options = {}) {
     const session = sessions.find((item) => item.id === activeId) || sessions[0] || null
     const runningRound = session ? ([...session.rounds].reverse().find(roundIsRunning) || null) : null
     const runningNow = Boolean(runningRound)
+    const stopping = stopTimers.current.has(runningRound)
     const rows = providers
     const targets = session ? effectiveSeatIds(session, rows) : []
     const workspaceRoot = (harnessInfo && harnessInfo.workspace) || ''
     const sessionWorkspace = session ? sessionWorkspacePath(workspaceRoot, session.id) : ''
-    const artifactSessionId = session ? session.id : ''
     const members = targets.map((id) => rows.find((row) => row.id === id)).filter(Boolean)
 
-    // Roots used to turn a clicked link into the `{ scope, path }` pair the
-    // host /workspace/preview route expects. Session scope wins over workspace
-    // scope because the session directory lives inside the workspace.
-    const rootForScope = (scope) => {
-      if (scope === 'root') {
-        return (artifactData && artifactData.root && artifactScope === 'root' ? artifactData.root : '')
-          || workspaceRoot
-      }
-      return (artifactData && artifactData.sessionRoot)
-        || (artifactData && artifactData.root && artifactScope === 'session' ? artifactData.root : '')
-        || sessionWorkspace
-    }
-    const joinDisplay = (root, relative) => {
-      const rawRoot = String(root || '')
-      const parts = String(relative || '').split('/').filter(Boolean)
-      if (!rawRoot) return parts.join('/')
-      if (!parts.length) return rawRoot
-      if (/^[A-Za-z]:/u.test(rawRoot) || rawRoot.includes('\\')) {
-        return `${rawRoot.replace(/[\\/]+$/u, '').replace(/\//gu, '\\')}\\${parts.join('\\')}`
-      }
-      return `${rawRoot.replace(/\/+$/u, '')}/${parts.join('/')}`
-    }
-    const displayPathFor = (scope, relative) => joinDisplay(rootForScope(scope), relative)
-    const linkRoots = {
+    // 0.2.21: Harness-native previews. Message links, deliverable cards and the
+    // top-bar artifact list no longer use the old custom drawer (scope tabs,
+    // conversation links, PDF iframe). Files open in Harness's native document
+    // preview, URLs in its native browser, and the artifact button opens a small
+    // current-session list whose file rows use the same native preview.
+    //
+    // `linkRoots` resolves relative paths and bare filenames to absolute ones.
+    // The native document preview needs a Session-scoped file address
+    // (`dsh-resource://file/session/<dshSessionId>/<absolute-or-relative-path>`),
+    // so it is built here from the current DSH Session id and handed to
+    // `nativeBridge.openResource`, which also returns to the Conversation so
+    // Harness's right sidebar can show.
+    const roundtableSessionId = session ? session.id : ''
+    const baseLinkRoots = {
       workspace: workspaceRoot,
       sessionWorkspace,
-      sessionId: artifactSessionId,
-      extraSessionRoots: [
-        artifactData && artifactData.sessionRoot,
-        artifactScope === 'session' && artifactData ? artifactData.root : '',
-      ].filter(Boolean),
-      extraWorkspaceRoots: [
-        artifactScope === 'root' && artifactData ? artifactData.root : '',
-      ].filter(Boolean),
+      sessionId: roundtableSessionId,
     }
-    const listingRelative = artifactData && typeof artifactData.relative === 'string'
-      ? artifactData.relative
-      : artifactPath
-    const listingAddress = joinDisplay(rootForScope(artifactScope), listingRelative)
-    const artifactCurrentAddress = artifactPreview
-      ? (artifactPreview.kind === 'url'
-        ? artifactPreview.url
-        : (artifactPreview.absolute || displayPathFor(artifactPreview.scope || artifactScope, artifactPreview.path || '')))
-      : (artifactAddress || listingAddress)
+    // Derive unique short-name hints from accepted task outputs in this session
+    // so a bare filename in the lead's final answer resolves to the worker's
+    // real path. Ambiguous basenames are dropped by collectFileHints.
+    const taskPathTexts = []
+    for (const round of (session && Array.isArray(session.rounds) ? session.rounds : [])) {
+      const project = round && round.project
+      if (!project) continue
+      for (const task of (Array.isArray(project.tasks) ? project.tasks : [])) {
+        if (task && task.deliverable === 'file' && task.verdict?.pass === true
+          && typeof task.text === 'string' && task.text) {
+          taskPathTexts.push(task.text)
+        }
+      }
+    }
+    const linkRoots = {
+      ...baseLinkRoots,
+      fileHints: collectFileHints(taskPathTexts, baseLinkRoots),
+    }
 
-    const disposePreview = (preview) => {
-      if (preview && preview.kind === 'pdf' && typeof preview.url === 'string' && preview.url.startsWith('blob:')) {
-        try {
-          URL.revokeObjectURL(preview.url)
-        } catch {
-          /* already revoked */
-        }
-      }
-    }
-    const responseError = async (response) => {
+    // All native opens go through one guarded call: a missing bridge, a
+    // missing right sidebar or a stale Session must surface an error we can
+    // show in place instead of throwing from a click handler.
+    const nativeCall = async (name, ...args) => {
+      const fn = nativeBridge && nativeBridge[name]
+      if (typeof fn !== 'function') return { ok: false, error: 'Harness 原生预览不可用' }
       try {
-        const data = await response.json()
-        if (data && typeof data.error === 'string' && data.error) return data.error
-      } catch {
-        /* not JSON */
-      }
-      return `HTTP ${response.status}`
-    }
-    const fetchPreviewResponse = async (scope, filePath) => {
-      const params = new URLSearchParams({ sessionId: session.id, scope, path: filePath })
-      const response = await fetch(`${apiBase}/workspace/preview?${params.toString()}`, { cache: 'no-store' })
-      if (!response.ok) throw new Error(await responseError(response))
-      return response
-    }
-    const buildPreview = async (scope, filePath, name, absolute, size) => {
-      const kind = previewKindForName(name)
-      const params = new URLSearchParams({ sessionId: session.id, scope, path: filePath })
-      if (kind === 'html') {
-        let html = ''
-        try {
-          const response = await fetchPreviewResponse(scope, filePath)
-          const contentType = (response.headers.get('content-type') || '').toLowerCase()
-          if (contentType.includes('application/json')) {
-            const data = await response.json().catch(() => null)
-            if (data && data.ok === false) throw new Error(data.error || 'HTML 预览失败')
-            throw new Error('预览接口没有返回 HTML')
-          }
-          html = await response.text()
-        } catch (err) {
-          // Old host builds do not expose /workspace/preview: fall back to the
-          // text returned by /workspace/file so HTML still renders in srcDoc.
-          const fallback = await requestJson(`/workspace/file?${params.toString()}`).catch(() => null)
-          if (fallback && fallback.kind === 'text') html = fallback.text || ''
-          else throw err
-        }
-        return { kind: 'html', name, path: filePath, scope, absolute, size, html, mime: 'text/html' }
-      }
-      if (kind === 'pdf' || kind === 'office') {
-        const response = await fetchPreviewResponse(scope, filePath)
-        const contentType = (response.headers.get('content-type') || '').toLowerCase()
-        if (contentType.includes('application/json')) {
-          const data = await response.json().catch(() => null)
-          throw new Error((data && data.error) || '文档预览失败')
-        }
-        const blob = await response.blob()
-        const url = URL.createObjectURL(blob)
-        return {
-          kind: 'pdf',
-          name,
-          path: filePath,
-          scope,
-          absolute,
-          size,
-          url,
-          mime: blob.type || 'application/pdf',
-          office: kind === 'office',
-        }
-      }
-      if (kind === 'image') {
-        return {
-          kind: 'image',
-          name,
-          path: filePath,
-          scope,
-          absolute,
-          size,
-          url: `${apiBase}/workspace/file?${params.toString()}`,
-        }
-      }
-      const data = await requestJson(`/workspace/file?${params.toString()}`)
-      if (data && data.kind === 'text') {
-        return {
-          kind: 'text',
-          name: data.name || name,
-          path: data.path || filePath,
-          scope,
-          absolute,
-          size: data.size,
-          text: data.text || '',
-          truncated: data.truncated === true,
-        }
-      }
-      if (data && data.kind === 'binary') {
-        return {
-          kind: 'binary',
-          name: data.name || name,
-          path: data.path || filePath,
-          scope,
-          absolute,
-          size: data.size,
-          mime: data.mime || '',
-        }
-      }
-      return {
-        kind: 'error',
-        name,
-        path: filePath,
-        scope,
-        absolute,
-        error: '暂不支持预览这个文件',
-        target: { scope, path: filePath, name, absolute, size },
+        const result = await fn(...args)
+        if (result && typeof result === 'object') return result
+        return { ok: result !== false }
+      } catch (error) {
+        return { ok: false, error: String((error && error.message) || error || 'Harness 原生预览不可用') }
       }
     }
-    const openFilePreview = async (target) => {
-      if (!session || !target) return
-      const scope = target.scope === 'root' ? 'root' : 'session'
-      const filePath = String(target.path || '').replace(/\\/gu, '/').replace(/^\/+/u, '')
-      if (!filePath) return
-      const name = target.name || basenameOf(filePath) || filePath
-      const absolute = target.absolute || displayPathFor(scope, filePath)
-      const requestId = previewRequestRef.current + 1
-      previewRequestRef.current = requestId
-      setArtifactOpen(true)
-      setArtifactError('')
-      setArtifactPreviewLoading(true)
-      setArtifactPreview({ kind: 'loading', name, path: filePath, scope, absolute })
-      setArtifactAddress(absolute)
-      setArtifactUrlFailed(false)
-      setArtifactTempOpen(false)
-      // Load the parent directory list alongside the preview.
-      setArtifactScope(scope)
-      setArtifactPath(parentDirectoryOf(filePath))
-      setArtifactRefreshKey((value) => value + 1)
-      try {
-        const preview = await buildPreview(scope, filePath, name, absolute, target.size)
-        if (previewRequestRef.current !== requestId) {
-          disposePreview(preview)
-          return
-        }
-        setArtifactPreview(preview)
-      } catch (err) {
-        if (previewRequestRef.current !== requestId) return
-        setArtifactPreview({
-          kind: 'error',
-          name,
-          path: filePath,
-          scope,
-          absolute,
-          error: String((err && err.message) || err || '读取文件失败'),
-          target: { scope, path: filePath, name, absolute, size: target.size },
-        })
-      } finally {
-        if (previewRequestRef.current === requestId) setArtifactPreviewLoading(false)
+
+    const revealFileInExplorer = async (resolved) => {
+      if (!resolved || resolved.kind !== 'file' || !resolved.ok) {
+        return { ok: false, error: '无法在资源管理器中打开' }
       }
-    }
-    const openWebLink = (url) => {
-      const value = String(url || '').trim()
-      if (!/^https?:\/\//iu.test(value)) return
-      previewRequestRef.current += 1
-      if (!session) {
-        window.open(value, '_blank', 'noopener,noreferrer')
-        return
-      }
-      setArtifactOpen(true)
-      setArtifactError('')
-      setArtifactPreviewLoading(false)
-      setArtifactUrlFailed(false)
-      setArtifactUrlNonce((value) => value + 1)
-      setArtifactPreview({ kind: 'url', name: value, url: value, absolute: value, scope: artifactScope, path: '' })
-      setArtifactAddress(value)
-    }
-    const openResolvedFile = (resolved) => {
-      if (!session || !resolved || resolved.kind !== 'file') return
-      if (!resolved.ok) {
-        previewRequestRef.current += 1
-        setArtifactOpen(true)
-        setArtifactError('')
-        setArtifactPreviewLoading(false)
-        setArtifactPreview({
-          kind: 'error',
-          name: resolved.raw || '链接',
-          error: resolved.error || '无法打开这个链接',
-          absolute: resolved.raw || '',
-          scope: artifactScope,
-        })
-        setArtifactAddress(resolved.raw || '')
-        return
-      }
-      const filePath = String(resolved.path || '')
-      const trailingSlash = /[\\/]$/u.test(String(resolved.raw || ''))
-      if (!filePath || trailingSlash || looksLikeDirectoryPath(filePath)) {
-        previewRequestRef.current += 1
-        setArtifactOpen(true)
-        setArtifactScope(resolved.scope)
-        setArtifactPath(filePath)
-        setArtifactData(null)
-        setArtifactPreview(null)
-        setArtifactPreviewLoading(false)
-        setArtifactError('')
-        setArtifactTempOpen(false)
-        setArtifactAddress(resolved.absolute || filePath)
-        setArtifactRefreshKey((value) => value + 1)
-        return
-      }
-      openFilePreview({
-        scope: resolved.scope,
-        path: filePath,
-        name: basenameOf(filePath),
-        absolute: resolved.absolute,
-      })
-    }
-    const revealResolvedFile = async (resolved) => {
-      if (!session || !resolved || resolved.kind !== 'file' || !resolved.ok) return
       try {
         await requestJson('/workspace/open', {
           sessionId: session.id,
           scope: resolved.scope,
           path: resolved.path,
         })
-        setError('')
+        return { ok: true }
       } catch (err) {
-        setError(String((err && err.message) || err || '打开文件所在地失败'))
+        return { ok: false, error: String((err && err.message) || err || '打开文件所在地失败') }
       }
     }
-    const openLink = (target, kindHint) => {
+
+    // "打开文件所在地" still uses the plugin's own Explorer route.
+    const revealResolvedFile = async (resolved) => {
+      if (!resolved || resolved.kind !== 'file' || !resolved.ok) return
+      const result = await revealFileInExplorer(resolved)
+      setError(result.ok ? '' : result.error)
+    }
+
+    const openNativeFile = async (target) => {
+      if (!session || !target || !target.path) return
+      setError('')
+      let nativeError = ''
+      const rawSessionId = typeof nativeBridge.getSessionId === 'function'
+        ? await Promise.resolve(nativeBridge.getSessionId()).catch(() => '')
+        : ''
+      const dshSessionId = typeof rawSessionId === 'string' ? rawSessionId.trim() : ''
+      if (dshSessionId) {
+        const address = dshFileAddressFor(dshSessionId, target.path)
+        if (address) {
+          const result = await nativeCall('openResource', address)
+          if (result.ok) return
+          nativeError = result.error || 'Harness 原生预览不可用'
+        }
+      } else {
+        nativeError = '无法确定当前 Harness 会话'
+      }
+      // Fallback when Harness's native preview cannot open the file: reveal it
+      // in Explorer through the existing route. Paths outside the roundtable
+      // roots have no plugin scope and can only use the native preview.
+      if (target.scope) {
+        const fallback = await revealFileInExplorer({
+          kind: 'file',
+          ok: true,
+          scope: target.scope,
+          path: target.relativePath || '',
+        })
+        if (fallback.ok) return
+        setError(`${nativeError || 'Harness 原生预览不可用'}；${fallback.error}`)
+        return
+      }
+      setError(nativeError || '无法用 Harness 原生预览打开这个文件')
+    }
+
+    const openWebLink = async (url) => {
+      const value = String(url || '').trim()
+      if (!/^https?:\/\//iu.test(value)) {
+        setError('不支持的链接类型（仅支持 http/https 网页与本地文件路径）')
+        return
+      }
+      setError('')
+      const result = await nativeCall('openBrowser', value)
+      if (result.ok) return
+      // Native browser unavailable (or no Session surface): fall back to a
+      // normal browser window, Harness's own external-page route.
+      try {
+        window.open(value, '_blank', 'noopener,noreferrer')
+        setError('')
+        return
+      } catch {
+        /* popup blocked; surface the native error below */
+      }
+      setError(result.error || '无法打开网页')
+    }
+
+    const openLink = async (target, kindHint) => {
       const raw = String(target || '').trim()
       if (!raw) return
+      setError('')
       const resolved = resolveLinkTarget(raw, linkRoots)
-      if (resolved.kind === 'url') {
-        openWebLink(resolved.url)
+      if (resolved.kind === 'url' && resolved.url) {
+        await openWebLink(resolved.url)
         return
       }
-      if (resolved.kind === 'file') {
-        openResolvedFile(resolved)
+      const fileTarget = nativeFileTargetOf(raw, resolved)
+      if (fileTarget) {
+        await openNativeFile(fileTarget)
         return
       }
-      if (!session) return
-      setArtifactOpen(true)
-      setArtifactPreviewLoading(false)
-      setArtifactPreview({
-        kind: 'error',
-        name: raw,
-        error: '不支持的链接类型（仅支持 http/https 网页与本地文件路径）',
-        absolute: raw,
-        scope: artifactScope,
-      })
-      setArtifactAddress(raw)
+      if (resolved.kind === 'file' && resolved.error) {
+        setError(resolved.error)
+        return
+      }
+      setError('不支持的链接类型（仅支持 http/https 网页与本地文件路径）')
       void kindHint
     }
     openLinkRef.current = openLink
@@ -5646,262 +5512,114 @@ export function createNativeApp(React, options = {}) {
     }, [])
     const linkContextValue = useMemo(() => ({ openLink: stableOpenLink }), [stableOpenLink])
 
-    useEffect(() => {
-      if (!artifactOpen || !artifactSessionId) return undefined
-      let cancelled = false
-      const scope = artifactScope
-      setArtifactLoading(true)
-      setArtifactError('')
-      const params = new URLSearchParams({ sessionId: artifactSessionId, scope })
-      if (artifactPath) params.set('path', artifactPath)
-      requestJson(`/workspace?${params.toString()}`)
-        .then((data) => {
-          if (cancelled) return
-          setArtifactData(data)
-          // Keep a preview/URL address when one is open; otherwise show the
-          // real absolute directory path the host resolved.
-          if (!artifactPreviewRef.current) {
-            const root = scope === 'root'
-              ? ((data && data.root) || workspaceRoot)
-              : ((data && data.sessionRoot) || (data && data.root) || sessionWorkspace)
-            const relative = data && typeof data.relative === 'string' ? data.relative : artifactPath
-            setArtifactAddress(joinDisplay(root, relative))
-          }
-        })
-        .catch((err) => {
-          if (cancelled) return
-          setArtifactData(null)
-          setArtifactError(String((err && err.message) || err || '读取产物失败'))
-        })
-        .finally(() => {
-          if (!cancelled) setArtifactLoading(false)
-        })
-      return () => {
-        cancelled = true
-      }
-    }, [artifactOpen, artifactSessionId, artifactScope, artifactPath, artifactRefreshKey, sessionWorkspace, workspaceRoot])
+    // Top-bar artifact button (0.2.21): a small list of the current roundtable
+    // session's artifacts. It keeps no scope tabs, no conversation-links block
+    // and no preview iframe: a file row hands its absolute path to Harness's
+    // native document preview, and a folder row descends one level.
+    // The list exists because the roundtable artifact folder lives under the
+    // Harness profile (`harnessInfo.workspace`) and can sit outside the current
+    // DSH Session's working directory, where the native files page cannot reach it.
+    const joinArtifactPath = (root, relative) => {
+      const base = String(root || '').replace(/[\\/]+$/u, '')
+      const parts = String(relative || '').split(/[\\/]+/u).filter(Boolean)
+      if (!base) return parts.join('/')
+      const sep = base.includes('\\') || /^[A-Za-z]:/u.test(base) ? '\\' : '/'
+      return parts.length ? `${base}${sep}${parts.join(sep)}` : base
+    }
 
-    useEffect(() => {
-      if (!artifactOpen) return undefined
-      const onKeyDown = (event) => {
-        if (event.key !== 'Escape') return
-        const target = event.target
-        if (target && target.closest && target.closest('.rtn-artifact-address-input')) {
-          setArtifactAddressDraft(artifactAddress)
-          return
-        }
-        setArtifactOpen(false)
-        setArtifactPreview(null)
-        setArtifactPreviewLoading(false)
-        setArtifactAddress('')
-        setArtifactUrlFailed(false)
-      }
-      document.addEventListener('keydown', onKeyDown)
-      return () => document.removeEventListener('keydown', onKeyDown)
-    }, [artifactOpen, artifactAddress])
-
-    useEffect(() => {
-      setArtifactAddressDraft(artifactAddress)
-    }, [artifactAddress])
-
-    useEffect(() => () => {
-      disposePreview(artifactPreview)
-    }, [artifactPreview])
+    const listedRootOf = (data) => {
+      const listed = data && (data.sessionRoot || data.root)
+      return typeof listed === 'string' && listed ? listed : sessionWorkspace || ''
+    }
 
     const closeArtifacts = () => {
-      previewRequestRef.current += 1
+      artifactRequestRef.current += 1
       setArtifactOpen(false)
-      setArtifactPreview(null)
-      setArtifactPreviewLoading(false)
+      setArtifactBusy(false)
+      setArtifactLoading(false)
       setArtifactError('')
-      setArtifactAddress('')
-      setArtifactUrlFailed(false)
-      setArtifactTempOpen(false)
+      setArtifactEntries([])
+      setArtifactDir('')
     }
 
-    const openArtifacts = () => {
-      previewRequestRef.current += 1
-      setArtifactScope('session')
-      setArtifactPath('')
-      setArtifactData(null)
-      setArtifactPreview(null)
-      setArtifactPreviewLoading(false)
-      setArtifactError('')
-      setArtifactAddress(sessionWorkspace)
-      setArtifactTempOpen(false)
-      setArtifactOpen(true)
-      setArtifactRefreshKey((value) => value + 1)
-    }
-
-    const switchArtifactScope = (scope) => {
-      if (scope === artifactScope) return
-      previewRequestRef.current += 1
-      setArtifactScope(scope)
-      setArtifactPath('')
-      setArtifactData(null)
-      setArtifactPreview(null)
-      setArtifactPreviewLoading(false)
-      setArtifactError('')
-      setArtifactTempOpen(false)
-      setArtifactAddress(scope === 'root' ? workspaceRoot : sessionWorkspace)
-    }
-
-    const navigateArtifact = (nextPath) => {
-      previewRequestRef.current += 1
-      setArtifactPath(nextPath || '')
-      setArtifactData(null)
-      setArtifactPreview(null)
-      setArtifactPreviewLoading(false)
-      setArtifactError('')
-      setArtifactTempOpen(false)
-      setArtifactAddress(displayPathFor(artifactScope, nextPath || ''))
-    }
-
-    const selectArtifactEntry = (entry) => {
-      if (!entry || !session) return
-      if (entry.type === 'dir') {
-        navigateArtifact(entry.path || '')
-        return
-      }
-      openFilePreview({
-        scope: artifactScope,
-        path: entry.path || entry.name || '',
-        name: entry.name,
-        size: entry.size,
-      })
-    }
-
-    const refreshArtifacts = () => {
-      setArtifactRefreshKey((value) => value + 1)
-      const preview = artifactPreview
-      if (!preview || preview.kind === 'loading') return
-      if (preview.kind === 'url') {
-        setArtifactUrlFailed(false)
-        setArtifactUrlNonce((value) => value + 1)
-        return
-      }
-      if (preview.kind === 'error') {
-        if (preview.target && preview.target.path) openFilePreview(preview.target)
-        return
-      }
-      if (preview.path && preview.scope) {
-        openFilePreview({
-          scope: preview.scope,
-          path: preview.path,
-          name: preview.name,
-          absolute: preview.absolute,
-        })
-      }
-    }
-
-    const openArtifactTarget = async () => {
+    const loadArtifactDir = async (dir = '') => {
       if (!session) return
-      const preview = artifactPreview
-      if (preview && preview.kind === 'url') {
-        window.open(preview.url, '_blank', 'noopener,noreferrer')
-        return
-      }
-      let scope = artifactScope
-      let target = artifactPath || ''
-      if (preview && preview.kind !== 'loading') {
-        scope = preview.scope || scope
-        if (preview.kind === 'error') {
-          target = preview.target ? preview.target.path : (preview.path || '')
-        } else {
-          target = preview.path || ''
-        }
-      }
-      try {
-        await requestJson('/workspace/open', { sessionId: session.id, scope, path: target })
-        setArtifactError('')
-      } catch (err) {
-        setArtifactPreview({
-          kind: 'error',
-          name: preview?.name || '打开失败',
-          path: preview?.path || '',
-          scope,
-          absolute: preview?.absolute || preview?.url || artifactAddress,
-          error: String((err && err.message) || err || '打开目录失败'),
-        })
-      }
-    }
-
-    const copyArtifactAddress = async () => {
-      const value = String(artifactCurrentAddress || artifactAddressDraft || '').trim()
-      if (!value) return
-      let copied = false
-      try {
-        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-          await navigator.clipboard.writeText(value)
-          copied = true
-        }
-      } catch {
-        /* fall through to execCommand */
-      }
-      if (!copied) {
-        try {
-          const area = document.createElement('textarea')
-          area.value = value
-          area.setAttribute('readonly', '')
-          area.style.position = 'fixed'
-          area.style.opacity = '0'
-          document.body.appendChild(area)
-          area.select()
-          copied = document.execCommand('copy')
-          document.body.removeChild(area)
-        } catch {
-          copied = false
-        }
-      }
-      if (!copied) return
-      setArtifactCopied(true)
-      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
-      copyTimerRef.current = setTimeout(() => {
-        copyTimerRef.current = 0
-        setArtifactCopied(false)
-      }, 1600)
-    }
-
-    const submitArtifactAddress = () => {
-      const raw = String(artifactAddressDraft || '').trim()
-      if (!raw) return
-      if (/^https?:\/\//iu.test(raw)) {
-        openWebLink(raw)
-        return
-      }
-      const resolved = resolveLinkTarget(raw, linkRoots)
-      if (resolved.kind === 'url') {
-        openWebLink(resolved.url)
-        return
-      }
-      if (resolved.kind === 'file' && resolved.ok) {
-        openResolvedFile(resolved)
-        return
-      }
-      previewRequestRef.current += 1
-      setArtifactOpen(true)
+      const requestId = artifactRequestRef.current + 1
+      artifactRequestRef.current = requestId
+      setArtifactLoading(true)
       setArtifactError('')
-      setArtifactPreviewLoading(false)
-      setArtifactPreview({
-        kind: 'error',
-        name: raw,
-        error: resolved.error || '无法识别的地址（支持 http/https 网页、绝对路径与会话内相对路径）',
-        absolute: raw,
-        scope: artifactScope,
-      })
-      setArtifactAddress(raw)
+      try {
+        const params = new URLSearchParams({ sessionId: session.id, scope: 'session' })
+        if (dir) params.set('path', dir)
+        const data = await requestJson(`/workspace?${params.toString()}`)
+        if (artifactRequestRef.current !== requestId) return
+        setArtifactRoot(listedRootOf(data))
+        setArtifactDir(data && typeof data.relative === 'string' ? data.relative : dir)
+        setArtifactEntries(Array.isArray(data && data.entries) ? data.entries : [])
+      } catch (err) {
+        if (artifactRequestRef.current !== requestId) return
+        setArtifactEntries([])
+        setArtifactError(String((err && err.message) || err || '读取产物失败'))
+      } finally {
+        if (artifactRequestRef.current === requestId) setArtifactLoading(false)
+      }
     }
 
-    const artifactDownloadUrl = (filePath, scopeOverride = artifactScope) => {
-      if (!session || !filePath) return ''
-      const params = new URLSearchParams({
-        sessionId: session.id,
-        scope: scopeOverride === 'root' ? 'root' : 'session',
-        path: filePath,
-        download: '1',
-      })
-      return `${apiBase}/workspace/file?${params.toString()}`
+    const openArtifactEntry = async (entry) => {
+      if (!session || !entry || entry.type === 'dir' || artifactBusy) return
+      const relative = String(entry.path || entry.name || '')
+      const absolute = joinArtifactPath(artifactRoot || sessionWorkspace, relative)
+      if (!absolute) {
+        setArtifactError('无法确定产物路径')
+        return
+      }
+      setArtifactError('')
+      setArtifactBusy(true)
+      try {
+        await openNativeFile({
+          path: absolute,
+          name: entry.name || basenameOf(absolute),
+          scope: 'session',
+          relativePath: relative,
+        })
+      } finally {
+        if (mounted.current) setArtifactBusy(false)
+      }
     }
+
+    const toggleArtifacts = () => {
+      if (artifactOpen) {
+        closeArtifacts()
+        return
+      }
+      setArtifactOpen(true)
+      setArtifactEntries([])
+      setArtifactDir('')
+      setArtifactError('')
+      setArtifactRoot(sessionWorkspace || '')
+      void loadArtifactDir('')
+    }
+
+    // Close the artifact list on an outside click or Escape, like the top menu.
+    useEffect(() => {
+      if (!artifactOpen) return undefined
+      const onPointerDown = (event) => {
+        if (event.target && event.target.closest) {
+          if (event.target.closest('.rtn-artifact-btn') || event.target.closest('.rtn-artifact-pop')) return
+        }
+        closeArtifacts()
+      }
+      const onKeyDown = (event) => {
+        if (event.key === 'Escape') closeArtifacts()
+      }
+      document.addEventListener('pointerdown', onPointerDown)
+      document.addEventListener('keydown', onKeyDown)
+      return () => {
+        document.removeEventListener('pointerdown', onPointerDown)
+        document.removeEventListener('keydown', onKeyDown)
+      }
+    }, [artifactOpen])
+
     const harnessOptions = harnessInfo?.available === true && Array.isArray(harnessInfo.permissions?.options)
       ? harnessInfo.permissions.options.filter((option) => option && typeof option.value === 'string')
       : []
@@ -5989,17 +5707,8 @@ export function createNativeApp(React, options = {}) {
     const startNewSessionFromDialog = (payload) => {
       const fresh = createSession({ ...payload, answerStyle: 'concise' })
       sessionsRef.current.unshift(fresh)
-      activeIdRef.current = fresh.id
-      setActiveId(fresh.id)
-      writeStored(ACTIVE_KEY, fresh.id)
-      if (payload.architecture === 'peer') setDebatesOpen(true)
-      setInput('')
-      setError('')
+      selectActive(fresh.id)
       setCreateArchitecture('')
-      setTraceOpen(false)
-      setAttachMenuOpen(false)
-      setPermissionMenuOpen(false)
-      setSlashMenuOpen(false)
       bump(true)
     }
 
@@ -6019,10 +5728,10 @@ export function createNativeApp(React, options = {}) {
       setError('')
     }
 
-    const openNativeHarnessBridge = async (permission) => {
+    const openNativeHarnessBridge = async (permission, signal) => {
       if (!harnessInfo || harnessInfo.available !== true) return null
       if (!permission) throw new Error('没有可用的 Harness 权限 preset')
-      const data = await requestJson('/harness/open', { permission })
+      const data = await requestJson('/harness/open', { permission }, signal)
       if (!data || !data.bridge) throw new Error('Harness 工具桥接未返回')
       return data.bridge
     }
@@ -6056,6 +5765,43 @@ export function createNativeApp(React, options = {}) {
       }
     }
 
+    /**
+     * 0.2.26: append a mid-run instruction to the active run. The server queues
+     * it and the project engine drains it at the next model-request boundary;
+     * this never aborts or restarts the run. Returns {ok, pending?, error?, code?}.
+     */
+    const postRunSteer = async (runId, text) => {
+      const id = String(runId || '').trim()
+      const value = String(text || '').trim()
+      if (!id) return { ok: false, error: '找不到正在运行的任务', code: 'inactive' }
+      if (!value) return { ok: false, error: '补充要求不能为空', code: 'empty_text' }
+      try {
+        const response = await fetch(`${apiBase}/api/runs/steer`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ runId: id, text: value }),
+          keepalive: true,
+        })
+        let data = null
+        try {
+          data = await response.json()
+        } catch {
+          data = null
+        }
+        if (!response.ok || !data || data.ok === false) {
+          return {
+            ok: false,
+            status: response.status,
+            code: (data && data.code) || (response.status === 404 ? 'inactive' : 'failed'),
+            error: (data && data.error) || `追加要求失败（${response.status}）`,
+          }
+        }
+        return { ok: true, pending: Number(data.pending) || 0 }
+      } catch (err) {
+        return { ok: false, error: (err && err.message) || '追加要求失败，请稍后重试', code: 'network' }
+      }
+    }
+
     /** One AbortController + run registry per send/resume attempt. */
     const beginRun = (round, existingRunId = '', sessionId = '') => {
       const controller = new AbortController()
@@ -6066,12 +5812,9 @@ export function createNativeApp(React, options = {}) {
     }
 
     const clearRun = (run) => {
-      if (stopTimerRef.current) {
-        clearTimeout(stopTimerRef.current)
-        stopTimerRef.current = 0
-      }
+      clearTimeout(stopTimers.current.get(run.round))
+      stopTimers.current.delete(run.round)
       if (run && runsRef.current.get(run.sessionId) === run) runsRef.current.delete(run.sessionId)
-      setStopping(false)
     }
 
     const handleRunStart = (round, runId) => {
@@ -6094,62 +5837,30 @@ export function createNativeApp(React, options = {}) {
       const current = sessionsRef.current.find((item) => item.id === activeIdRef.current)
         || sessionsRef.current[0]
       const run = current ? runsRef.current.get(current.id) : null
-      const target = (run && run.round)
-        || (current && current.rounds && [...current.rounds].reverse().find(roundIsRunning))
-        || (current && current.rounds && current.rounds.slice(-1)[0])
-        || null
-      if (!run && !target) return
-      if (target) {
-        if (run) {
-          target.stopped = true
-          if (target.project && typeof target.project === 'object') target.project.stopped = true
-        }
-      }
+      const target = run?.round || current?.rounds.slice().reverse().find(roundIsRunning)
+      if (!target || stopTimers.current.has(target)) return
       if (run) {
+        target.stopped = true
+        if (target.project) target.project.stopped = true
         run.stopping = true
-        // A resume run has no id until its run-start arrives; never send the
-        // abort for the previous checkpoint id.
-        const runId = run.runId || ''
-        if (runId) postRunAbort(runId)
-        if (stopTimerRef.current) clearTimeout(stopTimerRef.current)
-        // Give the backend stream one second to finish cleanly; otherwise abort
-        // the local fetch so a stuck connection cannot keep the UI busy.
-        stopTimerRef.current = setTimeout(() => {
-          stopTimerRef.current = 0
-          if (runsRef.current.get(run.sessionId) === run && !run.controller.signal.aborted) {
-            try {
-              run.controller.abort()
-            } catch {
-              /* already aborted */
-            }
-          }
-        }, 1000)
-      }
-      if (!run && target) {
-        // The stream may have been lost when the panel remounted. Ask the
-        // backend to abort the persisted run, then close the round locally if
-        // there is no live stream to deliver the final event.
+        if (run.runId) postRunAbort(run.runId)
+        // Let the server finish its SSE cleanup before aborting a stalled fetch.
+        stopTimers.current.set(target, setTimeout(() => {
+          if (runsRef.current.get(run.sessionId) === run) run.controller.abort()
+        }, 1000))
+      } else {
         if (target.runId) postRunAbort(target.runId)
-        if (stopTimerRef.current) clearTimeout(stopTimerRef.current)
-        stopTimerRef.current = setTimeout(() => {
-          stopTimerRef.current = 0
-          if (current && runsRef.current.get(current.id)) return
-          if (roundIsRunning(target)) {
-            const now = Date.now()
-            const elapsed = elapsedOfRound(target, now)
-            target.running = false
-            target.runStartedAt = 0
-            target.elapsedMs = elapsed
-            target.stopped = true
-            if (target.project && typeof target.project === 'object') target.project.stopped = true
-            finishRound(target, Boolean(target.project))
-            setArtifactRefreshKey((value) => value + 1)
-            bump(true)
-          }
-          setStopping(false)
-        }, 1200)
+        stopTimers.current.set(target, setTimeout(() => {
+          stopTimers.current.delete(target)
+          if (!mounted.current || !roundIsRunning(target) || runsRef.current.has(current.id)) return
+          target.elapsedMs = elapsedOfRound(target)
+          target.stopped = true
+          if (target.project) target.project.stopped = true
+          finishRound(target, Boolean(target.project))
+          bump(true)
+        }, 1200))
       }
-      setStopping(true)
+      setGuidanceNotice('')
       bump(false)
       scrollIfStick()
     }
@@ -6175,10 +5886,23 @@ export function createNativeApp(React, options = {}) {
         body: JSON.stringify(body),
         ...(controller ? { signal: controller.signal } : {}),
       })
-      if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`)
+      if (!response.ok || !response.body) throw new Error(await responseError(response))
       await readEvents(response, (event) => {
         if (event.type === 'run-start') {
           handleRunStart(round, event.runId)
+          return
+        }
+        if (event.type === 'seat-context') {
+          const answer = (round.answers || []).find((item) => item.id === event.id)
+          if (!answer) return
+          answer.context = peakContextOf(answer.context, event.context || null)
+          bump(false)
+          return
+        }
+        if (event.type === 'host-context') {
+          if (!round.host) return
+          round.host.context = peakContextOf(round.host.context, event.context || null)
+          bump(false)
           return
         }
         if (event.type === 'reasoning-delta' || event.type === 'tool-call' || event.type === 'tool-result') {
@@ -6193,12 +5917,7 @@ export function createNativeApp(React, options = {}) {
           } else {
             finishToolStep(target, event)
           }
-          const now = Date.now()
-          if (now - taskFlushRef.current >= 120) {
-            taskFlushRef.current = now
-            bump(false)
-            scrollIfStick()
-          }
+          paintStream()
           return
         }
         if (event.type === 'round-start') {
@@ -6250,8 +5969,7 @@ export function createNativeApp(React, options = {}) {
         if (event.type === 'host-delta') {
           if (!round.host) return
           round.host.text += event.text
-          bump(false)
-          scrollIfStick()
+          paintStream()
           return
         }
         if (event.type === 'host-done') {
@@ -6267,7 +5985,9 @@ export function createNativeApp(React, options = {}) {
               pending: true,
             }
           }
+          const previousContext = round.host.context || null
           Object.assign(round.host, event.result || {}, { pending: false })
+          round.host.context = peakContextOf(previousContext, round.host.context || null)
           bump(true)
           scrollIfStick()
           return
@@ -6276,20 +5996,21 @@ export function createNativeApp(React, options = {}) {
           const answer = round.answers.find((item) => item.id === event.id)
           if (!answer) return
           answer.text += event.text
-          bump(false)
-          scrollIfStick()
+          paintStream()
           return
         }
         if (event.type === 'seat-done') {
           const answer = round.answers.find((item) => item.id === event.id)
           if (!answer) return
+          const previousContext = answer.context || null
           Object.assign(answer, event.result || {}, { pending: false })
+          answer.context = peakContextOf(previousContext, answer.context || null)
           bump(true)
           scrollIfStick()
           return
         }
         if (event.type === 'failed') {
-          if (!round.stopped) setError(event.error || '请求失败')
+          if (!round.stopped) round.error = event.error || '请求失败'
           return
         }
         if (event.type === 'all-done') {
@@ -6326,12 +6047,37 @@ export function createNativeApp(React, options = {}) {
         body: JSON.stringify(body),
         ...(controller ? { signal: controller.signal } : {}),
       })
-      if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`)
+      if (!response.ok || !response.body) throw new Error(await responseError(response))
+      const reviewNotes = new Map()
+      const priorNotes = project.verifyReasoning || ''
       await readEvents(response, (event) => {
+        if (event.phase === 'verify' && event.taskId) {
+          if (event.type === 'reasoning-delta') {
+            reviewNotes.set(event.taskId, ((reviewNotes.get(event.taskId) || '') + (event.text || '')).slice(-1600))
+            // Keep concurrent streams readable even when providers reuse call IDs.
+            project.verifyReasoning = [priorNotes, ...Array.from(reviewNotes,
+              ([id, note]) => '【' + id + '】' + note)].filter(Boolean).join('\n').slice(-8000)
+            paintStream()
+            return
+          }
+          if (event.type === 'tool-call' || event.type === 'tool-result') {
+            event = { ...event,
+              toolCallId: event.toolCallId ? event.taskId + '/' + event.toolCallId : '',
+              summary: '【' + event.taskId + '】' + (event.summary || event.name || '工具调用') }
+          }
+        }
         if (event.type === 'project-start') {
           project.leadLabel = (event.lead && event.lead.label) || '主管'
           project.leadModel = (event.lead && event.lead.model) || ''
           project.phase = 'planning'
+          project.gate = null
+          project.planContext = null
+          project.verifyContext = null
+          bump(false)
+          return
+        }
+        if (event.type === 'plan-context') {
+          project.planContext = event.context || null
           bump(false)
           return
         }
@@ -6364,17 +6110,26 @@ export function createNativeApp(React, options = {}) {
           }
           project.final.text += event.text || ''
           project.phase = 'synthesizing'
-          const now = Date.now()
-          if (now - taskFlushRef.current >= 120) {
-            taskFlushRef.current = now
-            bump(false)
-            scrollIfStick()
+          paintStream()
+          return
+        }
+        if (event.type === 'project-direct-context') {
+          if (!project.final || project.final.status !== 'running') {
+            project.final = {
+              text: '', ok: true, error: '', ms: 0, usage: null, context: null, status: 'running',
+            }
           }
+          const nextContext = event.context || null
+          const nextTotal = Math.max(0, Number(nextContext && nextContext.total) || 0)
+          const prevTotal = Math.max(0, Number(project.final.context && project.final.context.total) || 0)
+          if (nextContext && nextTotal >= prevTotal) project.final.context = nextContext
+          bump(false)
           return
         }
         if (event.type === 'project-direct') {
           const ok = event.ok !== false
           project.direct = true
+          project.planUsage = null
           project.gate = null
           project.phase = 'done'
           project.final = {
@@ -6463,8 +6218,19 @@ export function createNativeApp(React, options = {}) {
           scrollIfStick()
           return
         }
+        if (event.type === 'verify-context') {
+          const nextContext = event.context || null
+          const nextTotal = Math.max(0, Number(nextContext && nextContext.total) || 0)
+          const prevTotal = Math.max(0, Number(project.verifyContext && project.verifyContext.total) || 0)
+          if (nextContext && nextTotal >= prevTotal) {
+            project.verifyContext = nextContext
+            bump(false)
+          }
+          return
+        }
         if (event.type === 'verify-start') {
           project.phase = 'verifying'
+          project.verifyStartedAt = Date.now()
           if (event.taskId) {
             const task = (project.tasks || []).find((item) => item.id === event.taskId)
             if (task) task.verifying = true
@@ -6479,7 +6245,7 @@ export function createNativeApp(React, options = {}) {
             project.verifyUsage = Array.isArray(project.verifyUsage) ? project.verifyUsage : []
             project.verifyUsage.push(event.usage)
           }
-          // The project runner verifies one task at a time:
+          // Each verdict belongs to one task. Independent verdicts may interleave.
           //   { round, taskId, verdicts: [that task's verdict] }
           // Old builds emitted one verify-done for all tasks; support both.
           const verdicts = Array.isArray(event.verdicts) ? event.verdicts.slice() : []
@@ -6493,7 +6259,7 @@ export function createNativeApp(React, options = {}) {
             const taskId = verdict.taskId || event.taskId
             const task = (project.tasks || []).find((item) => item.id === taskId)
             if (!task) continue
-            task.verdict = { pass: verdict.pass !== false, feedback: verdict.feedback || '' }
+            task.verdict = { pass: verdict.pass === true, feedback: verdict.feedback || '' }
             task.verifying = false
             task.verifyRound = Number.isFinite(round) && round > 0
               ? round
@@ -6517,6 +6283,8 @@ export function createNativeApp(React, options = {}) {
             task.text = ''
             task.steps = []
             task.reasoning = ''
+            task.reasoningAt = 0
+            task.startedAt = 0
             task.retry = null
             task.retrying = false
             task.reassign = null
@@ -6532,16 +6300,25 @@ export function createNativeApp(React, options = {}) {
           project.final = { status: 'running', text: '', ok: true, error: '', ms: 0, usage: null }
           project.synthesisSteps = []
           project.synthesisReasoning = ''
+          project.synthesisReasoningAt = 0
+          project.synthesisStartedAt = Date.now()
+          bump(false)
+          return
+        }
+        if (event.type === 'synthesis-context') {
+          if (!project.final || project.final.status !== 'running') {
+            project.final = { status: 'running', text: '', ok: true, error: '', ms: 0, usage: null }
+          }
+          const nextContext = event.context || null
+          const nextTotal = Math.max(0, Number(nextContext && nextContext.total) || 0)
+          const prevTotal = Math.max(0, Number(project.final.context && project.final.context.total) || 0)
+          if (nextContext && nextTotal >= prevTotal) project.final.context = nextContext
           bump(false)
           return
         }
         if (event.type === 'plan-delta') {
           project.planText = `${project.planText || ''}${event.text || ''}`.slice(-16_000)
-          const now = Date.now()
-          if (now - taskFlushRef.current >= 120) {
-            taskFlushRef.current = now
-            bump(false)
-          }
+          paintStream()
           return
         }
         if (event.type === 'reasoning-delta') {
@@ -6561,13 +6338,10 @@ export function createNativeApp(React, options = {}) {
             key = 'verifyReasoning'
           }
           if (!target) return
+          const atKey = key === 'reasoning' ? 'reasoningAt' : `${key}At`
+          if (!target[key]) target[atKey] = Date.now()
           target[key] = `${target[key] || ''}${event.text || ''}`.slice(-8_000)
-          const now = Date.now()
-          if (now - taskFlushRef.current >= 120) {
-            taskFlushRef.current = now
-            bump(false)
-            scrollIfStick()
-          }
+          paintStream()
           return
         }
         if (event.type === 'tool-call') {
@@ -6589,12 +6363,7 @@ export function createNativeApp(React, options = {}) {
           if (!target) return
           appendToolStep(target, event)
           if (assign) assign(target.steps)
-          const now = Date.now()
-          if (now - taskFlushRef.current >= 120) {
-            taskFlushRef.current = now
-            bump(false)
-            scrollIfStick()
-          }
+          paintStream()
           return
         }
         if (event.type === 'tool-result') {
@@ -6616,12 +6385,7 @@ export function createNativeApp(React, options = {}) {
           if (!target) return
           finishToolStep(target, event)
           if (assign) assign(target.steps)
-          const now = Date.now()
-          if (now - taskFlushRef.current >= 120) {
-            taskFlushRef.current = now
-            bump(false)
-            scrollIfStick()
-          }
+          paintStream()
           return
         }
         const task = (project.tasks || []).find((item) => item.id === event.taskId)
@@ -6665,6 +6429,8 @@ export function createNativeApp(React, options = {}) {
           task.error = ''
           task.steps = []
           task.reasoning = ''
+          task.reasoningAt = 0
+          task.startedAt = 0
           task.retrying = false
           task.verifying = false
           if (event.workerId) task.workerId = event.workerId
@@ -6704,15 +6470,26 @@ export function createNativeApp(React, options = {}) {
           task.verifying = false
           task.steps = []
           task.reasoning = ''
+          task.reasoningAt = 0
+          task.startedAt = 0
           if (failedMembers.length) project.failedMembers = failedMembers
           bump(true)
           scrollIfStick()
+          return
+        }
+        if (event.type === 'task-context' && task) {
+          const nextContext = event.context || null
+          const nextTotal = Math.max(0, Number(nextContext && nextContext.total) || 0)
+          const prevTotal = Math.max(0, Number(task.context && task.context.total) || 0)
+          if (nextContext && nextTotal >= prevTotal) task.context = nextContext
+          bump(false)
           return
         }
         if (event.type === 'task-start' && task) {
           task.status = 'running'
           task.startedAt = Date.now()
           task.attempts = Number(event.attempt) || task.attempts + 1
+          task.context = null
           if (event.workerId) task.workerId = event.workerId
           if (event.workerLabel) task.workerLabel = event.workerLabel
           if (event.workerModel) task.workerModel = event.workerModel
@@ -6726,6 +6503,7 @@ export function createNativeApp(React, options = {}) {
             task.error = ''
             task.steps = []
             task.reasoning = ''
+            task.reasoningAt = 0
           }
           if (task.retry) {
             task.retryError = task.retry.error || ''
@@ -6740,16 +6518,17 @@ export function createNativeApp(React, options = {}) {
         }
         if (event.type === 'task-delta' && task) {
           task.text += event.text
-          const now = Date.now()
-          if (now - taskFlushRef.current >= 120) {
-            taskFlushRef.current = now
-            bump(false)
-            scrollIfStick()
-          }
+          paintStream()
           return
         }
         if (event.type === 'task-done' && task) {
           const result = event.result || {}
+          const nextContext = result.context || null
+          const nextTotal = Math.max(0, Number(nextContext && nextContext.total) || 0)
+          const prevTotal = Math.max(0, Number(task.context && task.context.total) || 0)
+          const peakContext = nextContext && nextTotal >= prevTotal
+            ? nextContext
+            : (task.context || nextContext || null)
           Object.assign(task, {
             status: result.ok ? 'done' : 'error',
             text: result.ok ? (result.text || task.text) : task.text,
@@ -6758,7 +6537,7 @@ export function createNativeApp(React, options = {}) {
             errorKind: result.errorKind || '',
             ms: result.ms || 0,
             usage: result.usage || null,
-            context: result.context || null,
+            context: peakContext,
             retrying: false,
             verifying: false,
           })
@@ -6768,8 +6547,7 @@ export function createNativeApp(React, options = {}) {
         if (event.type === 'synthesis-delta') {
           if (!project.final) project.final = { status: 'running', text: '', ok: true, error: '', ms: 0, usage: null }
           project.final.text += event.text
-          bump(false)
-          scrollIfStick()
+          paintStream()
           return
         }
         if (event.type === 'synthesis-done') {
@@ -6815,6 +6593,7 @@ export function createNativeApp(React, options = {}) {
         }
         if (event.type === 'failed') {
           if (round.stopped) return
+          project.gate = null
           const message = event.error || '请求失败'
           setError(message)
           if (!project.final) {
@@ -6826,104 +6605,10 @@ export function createNativeApp(React, options = {}) {
       })
     }
 
-    const finishRound = (round, projectMode) => {
-      if (round) {
-        round.running = false
-        round.runStartedAt = 0
-        round.endedAt = Date.now()
-      }
-      if (projectMode) {
-        const project = round.project
-        if (project && !project.gate) {
-          project.phase = 'done'
-          if (!project.final) {
-            if (project.stopped || round.stopped) {
-              project.aborted = true
-              project.stopped = true
-              project.final = {
-                text: '',
-                ok: false,
-                error: '本轮已由用户停止',
-                aborted: true,
-                stopped: true,
-                failure: null,
-                ms: 0,
-                usage: null,
-                context: null,
-                status: 'done',
-              }
-            } else if (project.aborted) {
-              project.final = {
-                text: '',
-                ok: false,
-                error: (project.failure && project.failure.error) || '本轮已中止',
-                aborted: true,
-                stopped: false,
-                failure: project.failure || null,
-                ms: 0,
-                usage: null,
-                context: null,
-                status: 'done',
-              }
-            } else {
-              project.final = {
-                text: '',
-                ok: false,
-                error: '没有收到主管的答案（上游可能中断）。',
-                ms: 0,
-                usage: null,
-                status: 'done',
-              }
-            }
-          } else if (round.stopped || project.stopped) {
-            project.stopped = true
-            project.aborted = true
-            project.final.stopped = true
-            project.final.aborted = true
-            if (!project.final.error) project.final.error = '本轮已由用户停止'
-          }
-        }
-      } else {
-        for (const answer of round.answers || []) {
-          if (!answer.pending) continue
-          answer.pending = false
-          if (round.stopped) {
-            answer.stopped = true
-            if (answer.text) {
-              answer.ok = true
-              answer.error = ''
-            } else {
-              answer.ok = false
-              answer.error = '已停止'
-            }
-          } else {
-            answer.ok = false
-            answer.error = '没有收到回答'
-          }
-        }
-        if (round.host && round.host.pending) {
-          round.host.pending = false
-          if (round.stopped) {
-            round.host.stopped = true
-            if (round.host.text) {
-              round.host.ok = true
-              round.host.error = ''
-            } else {
-              round.host.ok = false
-              round.host.error = '已停止'
-            }
-          } else {
-            round.host.ok = false
-            round.host.error = '没有收到主持人的汇总'
-          }
-        }
-      }
-    }
-
     const requestModelTitle = (target, round) => {
-      if (!target || !round || !isDefaultSessionTitle(target.title)) return
+      if (!mounted.current || !target || !round || !isDefaultSessionTitle(target.title)) return
       if (titleJobsRef.current.has(target.id)) return
-      if (round.stopped) return
+      if (round.stopped || round.error || round.project?.final?.ok === false) return
       if (round.project && (round.project.aborted || round.project.gate || round.project.phase === 'awaiting_user')) return
       const originalTitle = target.title
       const question = String(round.content || '').trim().slice(0, 4000)
@@ -6979,26 +6664,7 @@ export function createNativeApp(React, options = {}) {
       const files = [...(fileList || [])]
       if (!files.length) return
       setError('')
-      let imageCount = attachments.filter((item) => item.kind === 'image').length
-      for (const file of files) {
-        const isImage = String(file.type || '').startsWith('image/')
-          || /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(String(file.name || ''))
-        if (isImage && imageCount >= MAX_IMAGES) {
-          setError(`最多一次带 ${MAX_IMAGES} 张图片`)
-          continue
-        }
-        try {
-          const attachment = isImage ? await prepareImageFile(file) : await prepareDocument(file)
-          if (!isImage && !String(attachment.text || '').trim()) {
-            setError(`${file.name} 里没有提取到文字`)
-            continue
-          }
-          if (isImage) imageCount += 1
-          setAttachments((current) => [...current, attachment])
-        } catch (error) {
-          setError(String(error?.message || error))
-        }
-      }
+      await prepareAttachments(draft, files, prepareImageFile, prepareDocument, updateDraft)
     }
 
     /** True when the drag payload contains real files (not dragged text/links). */
@@ -7098,12 +6764,71 @@ export function createNativeApp(React, options = {}) {
     }
 
     const sendQuestion = async () => {
-      const rawText = input.trim()
+      const rawText = draft.input.trim()
       const parsedSlash = parseSlashSkillCommand(rawText)
       const text = parsedSlash ? parsedSlash.rest : rawText
       const current = sessionsRef.current.find((item) => item.id === activeIdRef.current)
         || sessionsRef.current[0]
-      const pendingAttachments = attachments.slice()
+      // 0.2.26: while a project run is active, typing sends a mid-run
+      // instruction to the active run instead of starting a new round.
+      const runningRoundNow = current ? (current.rounds.find(roundIsRunning) || null) : null
+      if (booted && current && current.id === activeId && !draft.pending && runningRoundNow) {
+        if (!runningRoundNow.project) return
+        const steerAttachments = draft.attachments.slice()
+        if (steerAttachments.length) {
+          setError('执行中插话只支持文字，请等本轮结束后再发送附件。')
+          return
+        }
+        const steerText = rawText
+        if (!steerText) {
+          setError('请输入要追加的要求。')
+          return
+        }
+        if (steerText.length > 2000) {
+          setError('补充要求最多 2000 字，请缩短后再追加。')
+          return
+        }
+        const steerRun = [...runsRef.current.values()].find((item) => item.round === runningRoundNow) || null
+        if (!steerRun || steerRun.stopping || runningRoundNow.stopped) {
+          setError('本轮正在停止，无法追加要求。')
+          return
+        }
+        const steerRunId = steerRun.runId || runningRoundNow.runId || ''
+        if (!steerRunId) {
+          setError('任务尚未开始，请稍候再追加要求。')
+          return
+        }
+        setError('')
+        const posted = await postRunSteer(steerRunId, steerText)
+        if (!posted.ok) {
+          if (posted.code === 'inactive') setError('本轮已结束，无法追加。请等结果出来后重新发送。')
+          else if (posted.code === 'full') setError('待处理的补充要求已满，请等下一步生效后再补充。')
+          else setError(`追加要求失败：${posted.error || '请稍后重试'}`)
+          return
+        }
+        // Keep the visible question bubble in sync and remember it for tests /
+        // reload summaries; the backend queue is authoritative for delivery.
+        runningRoundNow.content = runningRoundNow.content
+          ? `${runningRoundNow.content}\n\n（执行中追加）${steerText}`
+          : `（执行中追加）${steerText}`
+        runningRoundNow.steering = [
+          ...(Array.isArray(runningRoundNow.steering) ? runningRoundNow.steering : []),
+          steerText,
+        ]
+        setInput('')
+        setAttachments([])
+        setSlashMenuOpen(false)
+        setAttachMenuOpen(false)
+        setPermissionMenuOpen(false)
+        setGuidanceNotice(posted.pending > 1
+          ? `已排队 ${posted.pending} 条补充要求，将在下一步生效。`
+          : '已追加补充要求，将在下一步生效。')
+        bump(true)
+        scrollIfStick()
+        return
+      }
+      if (!booted || current?.id !== activeId || draft.pending || runsRef.current.has(activeId)) return
+      const pendingAttachments = draft.attachments.slice()
       if (!current || current.rounds.some(roundIsRunning) || (!rawText && !pendingAttachments.length)) return
       if (!effectiveSeatIds(current, rows).length) {
         setError('这一组还没有入座成员，请先配置 API 座位。')
@@ -7114,11 +6839,15 @@ export function createNativeApp(React, options = {}) {
       let question = text
       if (documents.length) {
         const body = documents.map((item) => `【文件：${item.name}】\n${item.text || ''}`).join('\n\n')
-        question = `${text || '请阅读下面的文件内容，并据此回答。'}\n\n${body}`.slice(0, MAX_QUESTION_CHARS)
+        question = `${text || '请阅读下面的文件内容，并据此回答。'}\n\n${body}`
       } else if (!text) {
         question = parsedSlash ? '请根据当前对话应用这个 skill。' : '请看这些图片。'
       }
       if (parsedSlash) question = `${slashSkillPrompt(parsedSlash.skill)}\n\n${question}`
+      if (question.length > MAX_QUESTION_CHARS) {
+        setError('问题、技能与附件正文合计超过 40,000 个字符，请缩短内容或分次发送。')
+        return
+      }
       const displayAttachments = pendingAttachments.map((item) => item.kind === 'image'
         ? { kind: 'image', name: item.name, dataUrl: item.dataUrl }
         : { kind: 'file', name: item.name, chars: item.chars || 0 })
@@ -7160,6 +6889,7 @@ export function createNativeApp(React, options = {}) {
       setSlashMenuOpen(false)
       setSlashIndex(0)
       setError('')
+      setGuidanceNotice('')
       stickRef.current = true
       setStick(true)
       setThinkingOpen(false)
@@ -7169,7 +6899,8 @@ export function createNativeApp(React, options = {}) {
       const timingStart = Date.now()
       let harnessBridge = null
       try {
-        harnessBridge = await openNativeHarnessBridge(activeHarnessPermission)
+        harnessBridge = await openNativeHarnessBridge(activeHarnessPermission, run.controller.signal)
+        if (run.stopping) throw new DOMException('已停止', 'AbortError')
         const imagePayload = images.map((item) => ({ dataUrl: item.dataUrl }))
         if (projectMode) await runProject(round, question, roundIndex, null, imagePayload, harnessBridge, run.controller)
         else await runPeer(round, question, roundIndex, imagePayload, harnessBridge, run.controller)
@@ -7182,9 +6913,8 @@ export function createNativeApp(React, options = {}) {
           if (round.project) round.project.stopped = true
         } else {
           setError(`请求失败：${err.message}`)
-          if (!projectMode) {
-            round.error = `请求失败：${err.message}`
-          }
+          if (!projectMode) round.error = `请求失败：${err.message}`
+          else if (!round.project.final) round.project.final = { status: 'done', ok: false, error: err.message, text: '' }
         }
       } finally {
         closeNativeHarnessBridge(harnessBridge)
@@ -7194,7 +6924,7 @@ export function createNativeApp(React, options = {}) {
         finishRound(round, projectMode)
         requestModelTitle(current, round)
         clearRun(run)
-        setArtifactRefreshKey((value) => value + 1)
+        setGuidanceNotice('')
         bump(true)
         requestAnimationFrame(() => scrollIfStick())
       }
@@ -7203,12 +6933,13 @@ export function createNativeApp(React, options = {}) {
     const submitGate = async (round, roundIndex, gate, answers) => {
       const current = sessionsRef.current.find((item) => item.id === activeIdRef.current)
         || sessionsRef.current[0]
-      if (!current) return
+      if (!current || current.rounds[roundIndex] !== round || current.rounds.some(roundIsRunning) || runsRef.current.has(current.id)) return
       if (!round.runId) {
         setError('找不到这次运行的检查点，请刷新后重试。')
         return
       }
       setError('')
+      round.error = ''
       setPermissionMenuOpen(false)
       round.running = true
       round.runStartedAt = Date.now()
@@ -7220,7 +6951,8 @@ export function createNativeApp(React, options = {}) {
       const run = beginRun(round, '', current.id)
       bump(false)
       try {
-        harnessBridge = await openNativeHarnessBridge(activeHarnessPermission)
+        harnessBridge = await openNativeHarnessBridge(activeHarnessPermission, run.controller.signal)
+        if (run.stopping) throw new DOMException('已停止', 'AbortError')
         await runProject(round, round.content || '', roundIndex, {
           resumeRunId: round.runId,
           clarifyAnswers: answers,
@@ -7232,7 +6964,7 @@ export function createNativeApp(React, options = {}) {
           round.stopped = true
           if (round.project) round.project.stopped = true
         } else {
-          setError(`继续运行失败：${err.message}`)
+          round.error = `继续运行失败：${err.message}`
         }
       } finally {
         closeNativeHarnessBridge(harnessBridge)
@@ -7242,7 +6974,6 @@ export function createNativeApp(React, options = {}) {
         finishRound(round, true)
         requestModelTitle(current, round)
         clearRun(run)
-        setArtifactRefreshKey((value) => value + 1)
         bump(true)
         requestAnimationFrame(() => scrollIfStick())
       }
@@ -7288,14 +7019,22 @@ export function createNativeApp(React, options = {}) {
         model: '',
         context: null,
         source: 'empty',
+        strategy: 'empty',
+        candidates: [],
       }
     const rawContextPct = occupancy.capacity > 0 ? (occupancy.used / occupancy.capacity) * 100 : 0
     const contextPct = rawContextPct > 0 && rawContextPct < 1
       ? '<1%'
       : `${Math.min(100, rawContextPct).toFixed(0)}%`
     const ringPct = Math.max(0, Math.min(100, rawContextPct))
-    const contextTitle = `上下文占用（${occupancy.seatLabel || '当前席位'}）：最近一次主请求约 ${occupancy.used.toLocaleString('en-US')} tokens ÷ 有效输入 ${occupancy.capacity.toLocaleString('en-US')}（窗口 − 最大输出 − 5% 安全余量）。点击查看系统提示词 / 工具定义 / 对话消息拆解。`
-    const sendActive = !runningNow && booted && (input.trim().length > 0 || attachments.length > 0)
+    const peakContext = occupancy.strategy === 'all'
+    const contextRoundLabel = Number.isInteger(occupancy.roundIndex) && occupancy.roundIndex === sessionRounds.length - 1
+      ? '本轮'
+      : '最近一轮'
+    const contextTitle = `上下文占用：${contextRoundLabel}所有请求里占用最高的是 ${occupancy.seatLabel || '—'}${occupancy.source ? ` · ${contextSourceLabel(occupancy.source)}` : ''}，约 ${occupancy.used.toLocaleString('en-US')} tokens ÷ 有效输入 ${occupancy.capacity.toLocaleString('en-US')}（窗口 − 最大输出 − 5% 安全余量）。点击查看拆解。`
+    const canSteer = runningNow && Boolean(runningRound && runningRound.project)
+    const steerActive = canSteer && !draft.pending && booted && input.trim().length > 0
+    const sendActive = !draft.pending && !runningNow && booted && (input.trim().length > 0 || attachments.length > 0)
     const slashPattern = /^\/([^\s]*)$/.exec(input)
     const slashQuery = slashPattern ? slashPattern[1].toLowerCase() : ''
     const slashVisible = slashMenuOpen && Boolean(slashPattern)
@@ -7370,6 +7109,9 @@ export function createNativeApp(React, options = {}) {
       placeTracePanel()
       setTraceOpen(true)
     }
+    const openTrace = () => {
+      if (!traceOpen) toggleTrace()
+    }
 
     useEffect(() => {
       if (!traceOpen) return undefined
@@ -7381,6 +7123,7 @@ export function createNativeApp(React, options = {}) {
     const sessionBlock = (item) => {
       const active = Boolean(session && item.id === session.id)
       const menuOpen = sessionMenuId === item.id
+      const running = item.rounds.some(roundIsRunning)
       return h('div', {
         className: `rtn-session-block${active ? ' active' : ''}${menuOpen ? ' menu-open' : ''}`,
         key: item.id,
@@ -7391,8 +7134,16 @@ export function createNativeApp(React, options = {}) {
             className: `rtn-session${active ? ' active' : ''}`,
             onClick: () => selectActive(item.id),
           },
-            h('span', { className: 'rtn-session-title' }, item.title || '未命名课题组'),
-            h('span', { className: 'rtn-session-meta' }, sessionSummary(item, rows)),
+            h('span', { className: 'rtn-session-leading' },
+              h(StarIcon, {
+                name: item.architecture === 'peer' ? 'talk' : 'team',
+                className: 'rtn-session-icon',
+              }),
+            ),
+            h('span', { className: 'rtn-session-copy' },
+              h('span', { className: 'rtn-session-title' }, item.title || '未命名课题组'),
+              h('span', { className: 'rtn-session-meta' }, sessionSummary(item, rows)),
+            ),
           ),
           h('button', {
             type: 'button',
@@ -7405,7 +7156,7 @@ export function createNativeApp(React, options = {}) {
               event.stopPropagation()
               setSessionMenuId(menuOpen ? '' : item.id)
             },
-          }, '⋯'),
+          }, h(StarIcon, { name: 'dots', className: 'rtn-session-more-icon' })),
           menuOpen
             ? h('div', { className: 'rtn-session-menu', role: 'menu' },
               h('button', {
@@ -7417,7 +7168,7 @@ export function createNativeApp(React, options = {}) {
                   setSessionMenuId('')
                   setRenameSessionId(item.id)
                 },
-              }, '重命名'),
+              }, h(StarIcon, { name: 'paper', className: 'rtn-session-menu-icon' }), h('span', null, '重命名')),
               h('button', {
                 type: 'button',
                 className: 'rtn-session-menu-item',
@@ -7426,9 +7177,11 @@ export function createNativeApp(React, options = {}) {
                   event.stopPropagation()
                   setSessionMenuId('')
                   if (!active) selectActive(item.id)
-                  setSessionSettingsOpen(true)
+                  openSessionSettings()
                 },
-              }, '对话设置'),
+                disabled: running,
+                title: running ? '请先停止本轮再修改设置' : undefined,
+              }, h(StarIcon, { name: 'team', className: 'rtn-session-menu-icon' }), h('span', null, '对话设置')),
               h('button', {
                 type: 'button',
                 className: 'rtn-session-menu-item danger',
@@ -7438,7 +7191,9 @@ export function createNativeApp(React, options = {}) {
                   setSessionMenuId('')
                   requestDeleteSession(item.id)
                 },
-              }, '删除'),
+                disabled: running,
+                title: running ? '请先停止本轮再删除会话' : undefined,
+              }, h(StarIcon, { name: 'trash', className: 'rtn-session-menu-icon' }), h('span', null, '删除')),
             )
             : null,
         ),
@@ -7502,7 +7257,7 @@ export function createNativeApp(React, options = {}) {
           ? h('span', {
             className: `rtn-round-duration${live ? ' live' : ''}`,
             title: live ? '本轮已执行时间' : '本轮用时',
-          }, seconds(elapsed))
+          }, h(StarIcon, { name: 'time', className: 'rtn-meta-icon' }), h('span', null, seconds(elapsed)))
           : null,
         endClock
           ? h('span', {
@@ -7654,6 +7409,421 @@ export function createNativeApp(React, options = {}) {
       return nodes
     }
 
+    const projectAnswerStarted = (project) => Boolean(
+      project
+      && project.final
+      && typeof project.final.text === 'string'
+      && project.final.text.trim(),
+    )
+
+    const projectActivityFeed = (project) => {
+      if (!project) return null
+      const tasks = Array.isArray(project.tasks) ? project.tasks : []
+      const phase = project.phase || (tasks.length ? 'executing' : 'planning')
+      const items = []
+      const add = (item) => { if (item) items.push(item) }
+      const leadColor = 'var(--accent)'
+      const pushReasoning = ({ key, at, actor, color, text, running }) => {
+        const body = String(text || '')
+        if (!body.trim()) return
+        add({
+          key,
+          at: Number(at) || 0,
+          actor,
+          color,
+          kind: 'think',
+          kindLabel: '思考',
+          summary: lastLineOf(body, 120) || '思考中…',
+          detail: h('pre', { className: 'rtn-live-pre' }, body),
+          running: running === true,
+        })
+      }
+      const pushStep = ({ scope, step, actor, color }) => {
+        if (!step) return
+        const kind = step.kind || traceKindOf(step.name, step.category)
+        const detail = (step.arguments || step.text || step.error)
+          ? h('div', { className: 'rtn-live-detail' },
+            step.arguments
+              ? h('div', { className: 'rtn-live-detail-block' },
+                h('span', { className: 'rtn-live-detail-label' }, '参数'),
+                h('pre', { className: 'rtn-live-pre' }, step.arguments),
+              )
+              : null,
+            step.text
+              ? h('div', { className: 'rtn-live-detail-block' },
+                h('span', { className: 'rtn-live-detail-label' }, '结果'),
+                h('pre', { className: 'rtn-live-pre' }, step.text),
+              )
+              : null,
+            step.error
+              ? h('div', { className: 'rtn-live-detail-block is-failed' },
+                h('span', { className: 'rtn-live-detail-label' }, '错误'),
+                h('pre', { className: 'rtn-live-pre' }, step.error),
+              )
+              : null,
+          )
+          : null
+        add({
+          key: `${scope}:step:${step.id || step.name || items.length}`,
+          at: Number(step.at) || 0,
+          actor,
+          color,
+          kind,
+          kindLabel: TRACE_KIND_LABELS[kind] || '工具',
+          summary: step.summary || step.name || '工具调用',
+          detail,
+          running: step.status === 'running',
+          failed: step.ok === false || step.status === 'error',
+        })
+      }
+      const pushPending = ({ key, at, actor, color, text }) => {
+        add({
+          key,
+          at: Number(at) || 0,
+          actor,
+          color,
+          kind: 'think',
+          kindLabel: TRACE_KIND_LABELS.think || '过程',
+          summary: text,
+          detail: null,
+          pending: true,
+        })
+      }
+
+      // 主管规划/直答思考：原始规划 JSON 不放这里，放在底部折叠栏。
+      if (project.planReasoning) {
+        pushReasoning({
+          key: 'plan:reason',
+          at: project.planReasoningAt || 0,
+          actor: '主管',
+          color: leadColor,
+          text: project.planReasoning,
+          running: phase === 'planning' || (phase === 'synthesizing' && project.direct),
+        })
+      }
+      for (const step of Array.isArray(project.planSteps) ? project.planSteps : []) {
+        pushStep({ scope: 'plan', step, actor: '主管', color: leadColor })
+      }
+      if (phase === 'planning' && !project.planReasoning && !(project.planSteps || []).length) {
+        pushPending({
+          key: 'plan:pending',
+          at: project.planStartedAt || 0,
+          actor: '主管',
+          color: leadColor,
+          text: '正在理解需求并拆解任务…',
+        })
+      }
+
+      // 成员思考与工具执行：每个成员的命令/读取/编辑/执行都逐条进来。
+      for (const [taskIndex, task] of tasks.entries()) {
+        if (!task) continue
+        const worker = task.workerLabel || task.workerId || '成员'
+        const color = task.workerColor || 'var(--accent)'
+        const startedAt = Number(task.startedAt) || 0
+        if (task.reasoning) {
+          pushReasoning({
+            key: `task:${task.id || taskIndex}:reason`,
+            at: task.reasoningAt || startedAt,
+            actor: worker,
+            color,
+            text: task.reasoning,
+            running: task.status === 'running',
+          })
+        }
+        for (const step of Array.isArray(task.steps) ? task.steps : []) {
+          pushStep({ scope: `task:${task.id || taskIndex}`, step, actor: worker, color })
+        }
+        const hasTaskActivity = Boolean(task.reasoning) || (Array.isArray(task.steps) && task.steps.length > 0)
+        if (task.status === 'running' && !hasTaskActivity) {
+          pushPending({
+            key: `task:${task.id || taskIndex}:pending`,
+            at: startedAt,
+            actor: worker,
+            color,
+            text: task.retrying
+              ? `正在重试「${task.title || '子任务'}」…`
+              : `正在思考「${task.title || '子任务'}」…`,
+          })
+        }
+      }
+
+      // 成员失败留下可展开的一行，不让错误沉默消失。
+      for (const [index, item] of (Array.isArray(project.memberFailures) ? project.memberFailures : []).slice(-5).entries()) {
+        if (!item) continue
+        add({
+          key: `failure:${index}:${item.workerId || ''}:${item.taskId || ''}`,
+          at: Number(item.at) || 0,
+          actor: item.workerLabel || item.workerId || '成员',
+          color: 'var(--star-danger)',
+          kind: 'tool',
+          kindLabel: '失败',
+          summary: `执行失败${item.errorKind ? ` · ${item.errorKind}` : ''}${item.error ? ` · ${shortTraceText(item.error, 90)}` : ''}`,
+          detail: h('div', { className: 'rtn-live-detail' },
+            h('div', { className: 'rtn-live-detail-block is-failed' },
+              h('span', { className: 'rtn-live-detail-label' }, '成员'),
+              h('div', { className: 'rtn-live-failure-text' },
+                `${item.workerLabel || item.workerId || '成员'}${item.taskTitle ? ` · 任务：${item.taskTitle}` : ''}`,
+              ),
+            ),
+            item.error
+              ? h('div', { className: 'rtn-live-detail-block is-failed' },
+                h('span', { className: 'rtn-live-detail-label' }, '错误'),
+                h('pre', { className: 'rtn-live-pre' }, item.error),
+              )
+              : null,
+          ),
+          failed: true,
+        })
+      }
+
+      // 主管验收
+      if (project.verifyReasoning) {
+        pushReasoning({
+          key: 'verify:reason',
+          at: project.verifyReasoningAt || 0,
+          actor: '主管',
+          color: leadColor,
+          text: project.verifyReasoning,
+          running: phase === 'verifying',
+        })
+      }
+      for (const step of Array.isArray(project.verifySteps) ? project.verifySteps : []) {
+        pushStep({ scope: 'verify', step, actor: '主管', color: leadColor })
+      }
+      if (phase === 'verifying' && !project.verifyReasoning && !(project.verifySteps || []).length) {
+        const verifying = tasks.find((task) => task.verifying)
+        pushPending({
+          key: 'verify:pending',
+          at: project.verifyStartedAt || 0,
+          actor: '主管',
+          color: leadColor,
+          text: verifying ? `正在验收「${verifying.title || '子任务'}」…` : '正在验收成员产出…',
+        })
+      }
+
+      // 主管汇总/直答：正文开始前的思考；正文一出现，整个 feed 隐藏。
+      if (project.synthesisReasoning) {
+        pushReasoning({
+          key: 'synthesis:reason',
+          at: project.synthesisReasoningAt || 0,
+          actor: '主管',
+          color: leadColor,
+          text: project.synthesisReasoning,
+          running: phase === 'synthesizing',
+        })
+      }
+      for (const step of Array.isArray(project.synthesisSteps) ? project.synthesisSteps : []) {
+        pushStep({ scope: 'synthesis', step, actor: '主管', color: leadColor })
+      }
+      if (
+        phase === 'synthesizing'
+        && !project.direct
+        && !project.synthesisReasoning
+        && !(project.synthesisSteps || []).length
+        && !projectAnswerStarted(project)
+      ) {
+        pushPending({
+          key: 'synthesis:pending',
+          at: project.synthesisStartedAt || 0,
+          actor: '主管',
+          color: leadColor,
+          text: '正在汇总裁决…',
+        })
+      }
+      if (
+        project.direct
+        && !projectAnswerStarted(project)
+        && !project.planReasoning
+        && !(project.planSteps || []).length
+      ) {
+        pushPending({
+          key: 'direct:pending',
+          at: project.synthesisStartedAt || project.planStartedAt || 0,
+          actor: '主管',
+          color: leadColor,
+          text: '正在直接回答…',
+        })
+      }
+
+      if (!items.length) return null
+      items.sort((a, b) => (a.at || 0) - (b.at || 0))
+      return h('section', { className: 'rtn-live-activity', 'aria-label': '实时思考与执行过程' },
+        ...items.map((item) => {
+          const summaryChildren = [
+            h('span', { className: 'rtn-live-dot', style: { background: item.color || 'var(--accent)' } }),
+            h('span', { className: 'rtn-live-actor' }, item.actor),
+            h('span', { className: 'rtn-live-kind' }, h(TraceKindIcon, { kind: item.kind || 'tool' }), item.kindLabel || ''),
+            h('span', { className: 'rtn-live-text' }, item.summary || ''),
+            item.running ? h('span', { className: 'rtn-live-state' }, '进行中') : null,
+            item.detail ? h('span', { className: 'rtn-live-caret', 'aria-hidden': true }, h(StarIcon, { name: 'next', className: 'rtn-caret-icon' })) : null,
+          ]
+          if (!item.detail) {
+            return h('div', {
+              className: `rtn-live-row${item.pending ? ' is-pending' : ''}${item.failed ? ' is-failed' : ''}${item.running ? ' is-running' : ''}`,
+              key: item.key,
+            }, h('div', { className: 'rtn-live-summary' }, ...summaryChildren))
+          }
+          return h('details', {
+            className: `rtn-live-row${item.failed ? ' is-failed' : ''}${item.running ? ' is-running' : ''}`,
+            key: item.key,
+          },
+            h('summary', { className: 'rtn-live-summary' }, ...summaryChildren),
+            item.detail,
+          )
+        }),
+      )
+    }
+
+    /**
+     * 底部折叠栏：任务拆解 + 成员分工。默认收起；点击展开可看计划、任务
+     * brief/验收标准、改派/重试/返工反馈/验收结果和成员产出。
+     */
+    const projectTaskFold = (project) => {
+      if (!project) return null
+      const tasks = Array.isArray(project.tasks) ? project.tasks : []
+      const phase = project.phase || (tasks.length ? 'executing' : 'planning')
+      const open = Boolean(thinkingOpen)
+      const doneCount = tasks.filter((task) => task && (task.status === 'done' || task.status === 'error')).length
+      const runningCount = tasks.filter((task) => task && task.status === 'running').length
+      const summary = tasks.length
+        ? `${doneCount}/${tasks.length} 完成${runningCount ? ` · ${runningCount} 项执行中` : ''}${phase === 'verifying' ? ' · 验收中' : ''}${phase === 'synthesizing' ? ' · 汇总中' : ''}`
+        : (project.direct ? '主管直接回答' : '主管正在拆解任务…')
+      const taskRows = tasks.map((task, index) => {
+        if (!task) return null
+        const key = `fold-task:${task.id || index}`
+        const worker = task.workerLabel || task.workerId || '成员'
+        const color = task.workerColor || 'var(--accent)'
+        const failed = task.status === 'error' || task.ok === false
+        const formatLabel = taskFormatLabel(task)
+        const reassignLabel = taskReassignLabel(task)
+        const retryLabel = task.retry
+          ? retryDelayText(task.retry)
+          : (task.status === 'running' && task.retrying ? '重试执行中' : '')
+        return h('details', {
+          className: `rtn-live-task${task.status === 'running' ? ' is-running' : ''}${failed ? ' is-failed' : ''}`,
+          key,
+        },
+          h('summary', { className: 'rtn-live-task-summary' },
+            h('span', { className: 'rtn-live-dot', style: { background: color } }),
+            h('span', { className: 'rtn-live-task-title' }, task.title || '子任务'),
+            h('span', { className: 'rtn-live-task-worker' }, worker),
+            formatLabel ? h('span', { className: 'rtn-live-tag' }, formatLabel) : null,
+            reassignLabel
+              ? h('span', { className: `rtn-live-tag reassign${task.reassign && task.reassign.actor === 'lead' ? ' takeover' : ''}` }, reassignLabel)
+              : null,
+            retryLabel ? h('span', { className: 'rtn-live-tag retry' }, '重试') : null,
+            h('span', { className: 'rtn-live-task-status' },
+              task.verdict && task.verdict.pass === true
+                ? h(StarIcon, { name: 'tick', className: 'rtn-task-tick' })
+                : null,
+              h('span', null, taskTraceStatus(task)),
+            ),
+            h('span', { className: 'rtn-live-caret', 'aria-hidden': true }, h(StarIcon, { name: 'next', className: 'rtn-caret-icon' })),
+          ),
+          h('div', { className: 'rtn-live-task-body' },
+            h('div', { className: 'rtn-live-task-block' },
+              h('span', { className: 'rtn-live-detail-label' }, '任务'),
+              h('div', { className: 'rtn-live-task-copy' }, task.brief || '（未填写任务说明）'),
+            ),
+            h('div', { className: 'rtn-live-task-block' },
+              h('span', { className: 'rtn-live-detail-label' }, '验收标准'),
+              h('div', { className: 'rtn-live-task-copy' }, task.acceptance || task.brief || '（按任务说明验收）'),
+            ),
+            task.dependsOn && task.dependsOn.length
+              ? h('div', { className: 'rtn-live-task-block' },
+                h('span', { className: 'rtn-live-detail-label' }, '依赖'),
+                h('div', { className: 'rtn-live-task-copy' }, task.dependsOn.join('、')),
+              )
+              : null,
+            task.reassign
+              ? h('div', { className: 'rtn-live-task-block' },
+                h('span', { className: 'rtn-live-detail-label' }, reassignLabel || '改派'),
+                h('div', { className: 'rtn-live-task-copy' },
+                  `${task.reassign.fromWorkerLabel || task.reassignedFrom || '原成员'} → ${task.reassign.toWorkerLabel || task.workerLabel || '新成员'}`,
+                  ` · ${task.reassign.reason || (task.reassign.actor === 'lead' ? '由主管接管' : '由主管改派')}`,
+                ),
+              )
+              : null,
+            task.retry
+              ? h('div', { className: 'rtn-live-task-block' },
+                h('span', { className: 'rtn-live-detail-label' }, '重试'),
+                h('div', { className: 'rtn-live-task-copy' },
+                  `${retryDelayText(task.retry)}${task.retry.error ? ` · ${task.retry.error}` : ''}`,
+                ),
+              )
+              : null,
+            task.memberFailure
+              ? h('div', { className: 'rtn-live-task-block is-failed' },
+                h('span', { className: 'rtn-live-detail-label' }, '成员失败'),
+                h('div', { className: 'rtn-live-task-copy' },
+                  `${task.memberFailure.workerLabel || task.memberFailure.workerId || '成员'}${task.memberFailure.errorKind ? ` · [${task.memberFailure.errorKind}]` : ''}${task.memberFailure.error ? ` · ${task.memberFailure.error}` : ''}`,
+                ),
+              )
+              : null,
+            task.feedback
+              ? h('div', { className: 'rtn-live-task-block' },
+                h('span', { className: 'rtn-live-detail-label' }, '返工反馈'),
+                h('div', { className: 'rtn-live-task-copy' }, task.feedback),
+              )
+              : null,
+            task.verdict
+              ? h('div', { className: `rtn-live-task-block${task.verdict.pass === false ? ' is-failed' : ''}` },
+                h('span', { className: 'rtn-live-detail-label' }, '验收结果'),
+                h('div', { className: 'rtn-live-task-copy' },
+                  task.verdict.pass === true
+                    ? '通过'
+                    : `未通过${task.verdict.feedback ? `：${task.verdict.feedback}` : ''}`,
+                ),
+              )
+              : null,
+            task.error
+              ? h('div', { className: 'rtn-live-task-block is-failed' },
+                h('span', { className: 'rtn-live-detail-label' }, '错误'),
+                h('div', { className: 'rtn-live-task-copy' }, task.error),
+              )
+              : null,
+            task.text
+              ? h('details', { className: 'rtn-live-task-output' },
+                h('summary', null, '成员产出'),
+                h('div', { className: 'rtn-live-task-output-body' }, h(Markdown, { text: task.text })),
+              )
+              : null,
+          ),
+        )
+      })
+      return h('section', {
+        className: `rtn-thinking-panel rtn-live-task-fold${open ? ' open' : ''}`,
+        'aria-label': '任务拆解与分工',
+      },
+        h('button', {
+          type: 'button',
+          className: 'rtn-thinking-head',
+          'aria-expanded': open,
+          onClick: () => setThinkingOpen((value) => !value),
+        },
+          h('span', { className: 'rtn-thinking-head-main' },
+            h('span', { className: 'rtn-thinking-icon' }, h(StarIcon, { name: 'flow', className: 'rtn-trace-icon' })),
+            h('strong', { className: 'rtn-thinking-title' }, '任务拆解与分工'),
+            h('span', { className: 'rtn-thinking-phase' }, summary),
+          ),
+          h('span', { className: 'rtn-thinking-head-caret', 'aria-hidden': true }, h(StarIcon, { name: 'next', className: 'rtn-caret-icon' })),
+        ),
+        open
+          ? h('div', { className: 'rtn-thinking-body rtn-live-task-fold-body' },
+            tasks.length
+              ? taskRows
+              : h('div', { className: 'rtn-live-task-empty' }, '主管正在理解需求并拆解任务…'),
+            project.planText
+              ? h('details', { className: 'rtn-live-plan-raw' },
+                h('summary', null, '查看主管原始规划'),
+                h('pre', null, project.planText),
+              )
+              : null,
+          )
+          : null,
+      )
+    }
+
     const projectThinkingNode = (project) => {
       if (!project) return null
       const tasks = Array.isArray(project.tasks) ? project.tasks : []
@@ -7700,7 +7870,7 @@ export function createNativeApp(React, options = {}) {
             h('span', { className: 'rtn-thinking-worker' }, '主管'),
             h('span', { className: 'rtn-thinking-task' }, '理解需求并拆解任务'),
             h('span', { className: 'rtn-thinking-status' }, planStatus),
-            h('span', { className: 'rtn-thinking-row-caret', 'aria-hidden': true }, planOpen ? '▾' : '▸'),
+            h('span', { className: 'rtn-thinking-row-caret', 'aria-hidden': true }, h(StarIcon, { name: 'next', className: 'rtn-caret-icon' })),
           ),
           planOpen
             ? h('div', { className: 'rtn-thinking-item-body' },
@@ -7750,8 +7920,13 @@ export function createNativeApp(React, options = {}) {
               ? h('span', { className: `rtn-thinking-tag reassign${task.reassign && task.reassign.actor === 'lead' ? ' takeover' : ''}` }, reassignLabel)
               : null,
             retryLabel ? h('span', { className: 'rtn-thinking-tag retry' }, '重试') : null,
-            h('span', { className: 'rtn-thinking-status' }, taskTraceStatus(task)),
-        h('span', { className: 'rtn-thinking-row-caret', 'aria-hidden': true }, open ? '▾' : '▸'),
+            h('span', { className: 'rtn-thinking-status' },
+              task.verdict && task.verdict.pass === true
+                ? h(StarIcon, { name: 'tick', className: 'rtn-task-tick' })
+                : null,
+              h('span', null, taskTraceStatus(task)),
+            ),
+        h('span', { className: 'rtn-thinking-row-caret', 'aria-hidden': true }, h(StarIcon, { name: 'next', className: 'rtn-caret-icon' })),
       ),
       activityText
         ? h('div', { className: 'rtn-thinking-activity', title: activityText }, activityText)
@@ -7863,7 +8038,7 @@ export function createNativeApp(React, options = {}) {
             h('span', { className: 'rtn-thinking-worker' }, '主管'),
             h('span', { className: 'rtn-thinking-task' }, '验收裁决'),
             h('span', { className: 'rtn-thinking-status' }, phase === 'verifying' ? '验收中…' : `${project.verifyRounds || 0} 轮`),
-            h('span', { className: 'rtn-thinking-row-caret', 'aria-hidden': true }, verifyOpen ? '▾' : '▸'),
+            h('span', { className: 'rtn-thinking-row-caret', 'aria-hidden': true }, h(StarIcon, { name: 'next', className: 'rtn-caret-icon' })),
           ),
           verifyOpen
             ? h('div', { className: 'rtn-thinking-item-body' },
@@ -7896,7 +8071,7 @@ export function createNativeApp(React, options = {}) {
             h('span', { className: 'rtn-thinking-worker' }, '主管'),
             h('span', { className: 'rtn-thinking-task' }, '汇总裁决'),
             h('span', { className: 'rtn-thinking-status' }, phase === 'synthesizing' ? '汇总中…' : '完成'),
-            h('span', { className: 'rtn-thinking-row-caret', 'aria-hidden': true }, synthOpen ? '▾' : '▸'),
+            h('span', { className: 'rtn-thinking-row-caret', 'aria-hidden': true }, h(StarIcon, { name: 'next', className: 'rtn-caret-icon' })),
           ),
           synthOpen
             ? h('div', { className: 'rtn-thinking-item-body' },
@@ -7920,7 +8095,7 @@ export function createNativeApp(React, options = {}) {
             h('span', { className: 'rtn-thinking-phase' }, phaseText),
           ),
           latest ? h('span', { className: 'rtn-thinking-latest' }, latest) : null,
-          h('span', { className: 'rtn-thinking-head-caret', 'aria-hidden': true }, thinkingOpen ? '▾' : '▸'),
+          h('span', { className: 'rtn-thinking-head-caret', 'aria-hidden': true }, h(StarIcon, { name: 'next', className: 'rtn-caret-icon' })),
         ),
         thinkingOpen
           ? h('div', { className: 'rtn-thinking-body' },
@@ -7940,42 +8115,29 @@ export function createNativeApp(React, options = {}) {
       )
     }
 
-    const fileLinksFromText = (text) => {
-      const files = []
-      const seen = new Set()
-      for (const token of extractLinks(text || '')) {
-        if (!token || token.kind !== 'file') continue
-        const resolved = resolveLinkTarget(token.target, linkRoots)
-        if (!resolved || resolved.kind !== 'file' || !resolved.ok) continue
-        const key = `${resolved.scope}:${resolved.path}`
-        if (seen.has(key)) continue
-        seen.add(key)
-        files.push({
-          key,
-          name: basenameOf(resolved.path) || resolved.raw || '文件',
-          extension: fileExtensionOf(resolved.path) || '',
-          resolved,
-        })
-      }
-      return files
-    }
-
     const roundDeliverables = (round) => {
       const project = round && round.project
       if (project) {
         const final = project.final
         if (!final || final.ok === false || final.aborted || final.stopped) return []
-        const fromFinal = fileLinksFromText(final.text || '')
-        if (fromFinal.length) return fromFinal
-        const fallback = (project.tasks || [])
+        const passedTaskTexts = (project.tasks || [])
           .filter((task) => task && task.deliverable === 'file' && task.status === 'done'
             && task.verdict && task.verdict.pass !== false && task.text)
           .map((task) => task.text)
-          .join('\n')
-        return fileLinksFromText(fallback)
+        // 0.2.19: a file task that did not pass acceptance must never become a
+        // deliverable card just because it was mentioned in the final answer.
+        const rejectedTaskTexts = (project.tasks || [])
+          .filter((task) => task && task.deliverable === 'file' && task.text
+            && !(task.status === 'done' && task.verdict && task.verdict.pass !== false))
+          .map((task) => task.text)
+        return collectDeliverableFiles({
+          finalText: final.text || '',
+          taskTexts: passedTaskTexts,
+          rejectedTaskTexts,
+        }, linkRoots)
       }
       if (round && round.host && round.host.text && !round.host.pending) {
-        return fileLinksFromText(round.host.text)
+        return collectDeliverableFiles({ finalText: round.host.text }, linkRoots)
       }
       return []
     }
@@ -7989,7 +8151,7 @@ export function createNativeApp(React, options = {}) {
             h('button', {
               type: 'button',
               className: 'rtn-file-card-main',
-              title: `在侧边栏打开 ${file.name}`,
+              title: `在 Harness 中预览 ${file.name}`,
               onClick: () => openLink(file.resolved.raw, 'file'),
             },
               h('span', { className: 'rtn-file-card-icon' }, h(FileIcon, { className: 'rtn-file-card-glyph' })),
@@ -7997,6 +8159,7 @@ export function createNativeApp(React, options = {}) {
                 h('strong', null, file.name),
                 h('small', null, file.extension ? file.extension.toUpperCase() : '文件'),
               ),
+              h(StarIcon, { name: 'next', className: 'rtn-file-card-arrow' }),
             ),
             h('button', {
               type: 'button',
@@ -8013,6 +8176,50 @@ export function createNativeApp(React, options = {}) {
       )
     }
 
+    const projectSummaryNode = (project) => {
+      const tasks = Array.isArray(project && project.tasks) ? project.tasks : []
+      if (!tasks.length) return null
+      const accepted = tasks.filter((task) => task && task.verdict && task.verdict.pass === true).length
+      return h('section', { className: 'rtn-plan-summary', 'aria-label': '执行与验收' },
+        h('div', { className: 'rtn-plan-summary-head' },
+          h('span', { className: 'rtn-plan-summary-heading' }, '执行与验收'),
+          h('span', { className: 'rtn-plan-summary-count' }, `${accepted} / ${tasks.length} 项已验收`),
+          h('button', {
+            type: 'button',
+            className: 'rtn-plan-summary-trace',
+            title: '查看执行轨迹',
+            onClick: openTrace,
+          }, h(StarIcon, { name: 'flow', className: 'rtn-plan-summary-trace-icon' }), h('span', null, '轨迹')),
+        ),
+        ...tasks.map((task) => {
+          const pass = task && task.verdict && task.verdict.pass === true
+          const rejected = task && task.verdict && task.verdict.pass === false
+          const failed = task && (task.ok === false || task.status === 'error')
+          const running = task && task.status === 'running'
+          const meta = pass ? '已验收'
+            : rejected ? '未通过验收'
+              : failed ? '执行失败'
+                : running ? '执行中'
+                  : '待验收'
+          return h('div', {
+            className: `rtn-plan-summary-row${pass ? ' ok' : rejected || failed ? ' bad' : running ? ' active' : ''}`,
+            key: `summary-${task.id || task.title}`,
+          },
+            h('span', { className: 'rtn-plan-summary-mark' },
+              pass ? h(StarIcon, { name: 'tick', className: 'rtn-plan-summary-icon' })
+                : rejected || failed ? h(StarIcon, { name: 'close', className: 'rtn-plan-summary-icon' })
+                  : running ? h('i', { className: 'rtn-plan-summary-dot' })
+                    : null,
+            ),
+            h('span', { className: 'rtn-plan-summary-task' }, task.title || '子任务'),
+            h('span', { className: 'rtn-plan-summary-meta' },
+              `${task.workerLabel || task.workerId || '成员'}　·　${meta}`,
+            ),
+          )
+        }),
+      )
+    }
+
     const projectRound = (round, index) => {
       const project = round.project || {}
       const gate = project.gate && Array.isArray(project.gate.questions) ? project.gate : null
@@ -8024,6 +8231,9 @@ export function createNativeApp(React, options = {}) {
       const running = !gate && phase !== 'done' && phase !== 'awaiting_user' && (!final || finalRunning)
       const stoppedFinal = Boolean(project.stopped || (final && final.stopped))
       const abortedFinal = Boolean(project.aborted || (final && final.aborted))
+      const answerStarted = projectAnswerStarted(project)
+      const showActivityFeed = !gate && running && !answerStarted
+      const showTaskFold = !gate && !project.direct && (running || abortedFinal)
       let body
       if (gate) {
         body = h(GateCard, {
@@ -8075,7 +8285,9 @@ export function createNativeApp(React, options = {}) {
       return h('div', { className: 'round project-round', key: `round-${index}`, 'data-round-index': index },
         questionNode(round),
         round.error ? h('div', { className: 'rtn-round-error' }, round.error) : null,
-        (running || abortedFinal) ? projectThinkingNode(project) : null,
+        showActivityFeed ? projectActivityFeed(project) : null,
+        showTaskFold ? projectTaskFold(project) : null,
+        (phase === 'done' && !abortedFinal && !stoppedFinal) ? projectSummaryNode(project) : null,
         body,
         phase === 'done' ? deliverablesNode(roundDeliverables(round)) : null,
         roundMeta(round, index, !gate && (running || phase === 'done' || phase === undefined)),
@@ -8113,7 +8325,7 @@ export function createNativeApp(React, options = {}) {
         const head = h('div', { className: 'rtn-usage-head rtn-context-head' },
           h('div', { className: 'rtn-usage-title' },
             h('strong', null, `上下文已用 ${Math.min(999, percent).toFixed(0)}%`),
-            h('span', null, '主请求 · 最近一次'),
+            h('span', null, peakContext ? `${contextRoundLabel}最高占用 · 全部请求取最高` : '尚无请求'),
           ),
           h('span', { className: 'rtn-usage-total' }, totalText),
         )
@@ -8127,7 +8339,7 @@ export function createNativeApp(React, options = {}) {
         const fraction = Math.min(100, Math.max(0, percent))
         const body = h('div', { className: 'rtn-usage-body rtn-context-body' },
           h('div', { className: 'rtn-context-seat' },
-            h('span', null, occupancy.seatLabel || '当前席位'),
+            h('span', null, `占用最高：${occupancy.seatLabel || '—'} · ${contextSourceLabel(occupancy.source)}`),
             occupancy.model ? h('small', null, occupancy.model) : null,
           ),
           h('div', { className: 'rtn-context-progress', role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': Math.round(fraction) },
@@ -8264,508 +8476,6 @@ export function createNativeApp(React, options = {}) {
       }, '此金额为大约金额，并非准确数额')
       : null
 
-    const sessionLinkSignature = [
-      session ? session.id : '',
-      sessionRounds.length,
-      lastRound ? (lastRound.endedAt || 0) : 0,
-      artifactRefreshKey,
-      sessionWorkspace,
-      workspaceRoot,
-      artifactData && artifactData.sessionRoot ? artifactData.sessionRoot : '',
-      artifactData && artifactData.root ? artifactData.root : '',
-    ].join('|')
-    const sessionLinks = useMemo(() => {
-      if (!artifactOpen || !session) return []
-      return collectSessionLinks(sessionRounds, linkRoots)
-    }, [artifactOpen, session, sessionLinkSignature])
-
-    const artifactSidebarNode = (() => {
-      if (!artifactOpen || !session) return null
-      const entries = Array.isArray(artifactData && artifactData.entries) ? artifactData.entries : []
-      const currentRoot = (artifactData && artifactData.root)
-        || (artifactScope === 'session' ? sessionWorkspace : workspaceRoot)
-      const sessionRoot = (artifactData && artifactData.sessionRoot) || sessionWorkspace
-      const relative = artifactData && artifactData.relative ? artifactData.relative : ''
-      const rootLabel = artifactScope === 'root' ? '工作区' : '本会话'
-      const parts = workspaceRelativeParts(relative)
-      const crumbs = [
-        h('button', {
-          type: 'button',
-          className: `rtn-artifact-crumb${parts.length ? '' : ' current'}`,
-          key: 'crumb-root',
-          onClick: () => navigateArtifact(''),
-        }, rootLabel),
-      ]
-      let accumulated = ''
-      for (const part of parts) {
-        accumulated = accumulated ? `${accumulated}/${part}` : part
-        const prefix = accumulated
-        crumbs.push(h('span', { className: 'rtn-artifact-crumb-sep', key: `sep-${prefix}` }, '/'))
-        crumbs.push(h('button', {
-          type: 'button',
-          className: 'rtn-artifact-crumb current',
-          key: `crumb-${prefix}`,
-          onClick: () => navigateArtifact(prefix),
-        }, part))
-      }
-      // Keep `_tmp_*` scratch files and dotfiles out of the first screen; they
-      // stay one click away under the "临时文件" toggle.
-      const normalEntries = []
-      const tempEntries = []
-      for (const entry of entries) {
-        const name = String(entry.name || '')
-        if (name.startsWith('_') || name.startsWith('.')) tempEntries.push(entry)
-        else normalEntries.push(entry)
-      }
-      const entryRow = (entry) => {
-        const isDir = entry.type === 'dir'
-        const selected = Boolean(artifactPreview && artifactPreview.path === entry.path
-          && (artifactPreview.scope || artifactScope) === artifactScope)
-        return h('button', {
-          type: 'button',
-          className: `rtn-artifact-row${isDir ? ' is-dir' : ''}${selected ? ' selected' : ''}`,
-          key: entry.path || entry.name,
-          title: entry.path || entry.name,
-          onClick: () => selectArtifactEntry(entry),
-        },
-          h('span', { className: 'rtn-artifact-row-glyph' },
-            isDir
-              ? h(FolderIcon, { className: 'rtn-artifact-row-icon' })
-              : h(FileIcon, { className: 'rtn-artifact-row-icon' }),
-          ),
-          h('span', { className: 'rtn-artifact-row-main' },
-            h('span', { className: 'rtn-artifact-row-name' }, entry.name || '未命名'),
-            h('span', { className: 'rtn-artifact-row-meta' },
-              isDir ? '文件夹' : formatBytes(entry.size),
-            ),
-          ),
-          isDir ? h('span', { className: 'rtn-artifact-row-arrow', 'aria-hidden': true }, '›') : null,
-        )
-      }
-      const listNodes = normalEntries.map(entryRow)
-      const tempNodes = tempEntries.map(entryRow)
-      const tempToggle = tempEntries.length
-        ? h('button', {
-          type: 'button',
-          key: 'artifact-temp-toggle',
-          className: `rtn-artifact-temp-toggle${artifactTempOpen ? ' open' : ''}`,
-          'aria-expanded': artifactTempOpen,
-          onClick: () => setArtifactTempOpen((value) => !value),
-        },
-          h('span', null, artifactTempOpen ? '收起临时文件' : '临时文件'),
-          h('span', { className: 'rtn-artifact-temp-count' }, `${tempEntries.length} 项`),
-          h('span', { className: 'rtn-artifact-temp-caret', 'aria-hidden': true }, artifactTempOpen ? '▾' : '▸'),
-        )
-        : null
-      const visibleLinks = sessionLinks.slice(0, 24)
-      const linkNodes = visibleLinks.map((link, index) => {
-        const isUrl = link.kind === 'url'
-        const resolved = link.resolved || {}
-        const main = isUrl
-          ? (resolved.url || link.raw)
-          : (resolved.ok ? (resolved.path || '（根目录）') : link.raw)
-        const metaBits = [`第 ${link.roundIndex + 1} 轮`, link.speaker].filter(Boolean)
-        if (!isUrl && resolved.ok) metaBits.push(resolved.scope === 'root' ? '工作区' : '本会话')
-        if (!isUrl && link.label && link.label !== link.raw && link.label !== main) metaBits.push(link.label)
-        if (resolved.ok === false) metaBits.push('无法定位')
-        return h('button', {
-          type: 'button',
-          className: `rtn-artifact-link${isUrl ? ' is-url' : ''}${resolved.ok === false ? ' is-invalid' : ''}`,
-          key: link.key || `link-${index}`,
-          title: isUrl ? (resolved.url || link.raw) : (resolved.ok ? resolved.absolute : link.raw),
-          onClick: () => openLink(link.raw, link.kind),
-        },
-          h('span', { className: 'rtn-artifact-link-glyph' },
-            isUrl
-              ? h(GlobeIcon, { className: 'rtn-artifact-link-icon' })
-              : h(FileIcon, { className: 'rtn-artifact-link-icon' }),
-          ),
-          h('span', { className: 'rtn-artifact-link-main' },
-            h('span', { className: 'rtn-artifact-link-name' }, main),
-            h('span', { className: 'rtn-artifact-link-meta' }, metaBits.join(' · ')),
-          ),
-          h('span', { className: 'rtn-artifact-link-arrow', 'aria-hidden': true }, '↗'),
-        )
-      })
-      const linksSection = h('div', { className: 'rtn-artifact-links' },
-        h('button', {
-          type: 'button',
-          className: 'rtn-artifact-links-head',
-          'aria-expanded': artifactLinksOpen,
-          onClick: () => setArtifactLinksOpen((value) => !value),
-        },
-          h('span', { className: 'rtn-artifact-links-title' },
-            h(LinkIcon, { className: 'rtn-artifact-links-icon' }),
-            '对话中的链接',
-          ),
-          h('span', { className: 'rtn-artifact-links-count' }, `${sessionLinks.length} 个`),
-          h('span', { className: 'rtn-artifact-links-caret', 'aria-hidden': true }, artifactLinksOpen ? '▾' : '▸'),
-        ),
-        artifactLinksOpen
-          ? h('div', { className: 'rtn-artifact-links-body' },
-            linkNodes.length
-              ? h(React.Fragment, null,
-                h('div', { className: 'rtn-artifact-links-list' }, ...linkNodes),
-                sessionLinks.length > visibleLinks.length
-                  ? h('div', { className: 'rtn-artifact-links-more' }, `只显示最近 ${visibleLinks.length} 个，共 ${sessionLinks.length} 个`)
-                  : null,
-              )
-              : h('div', { className: 'rtn-artifact-links-empty' }, '这一轮对话里还没有可点击的网页或文件路径。'),
-          )
-          : null,
-      )
-      const addressBar = h('div', { className: 'rtn-artifact-address' },
-        h('div', { className: 'rtn-artifact-address-box' },
-          h('input', {
-            type: 'text',
-            className: 'rtn-artifact-address-input',
-            value: artifactAddressDraft,
-            spellCheck: false,
-            placeholder: '粘贴文件绝对路径、会话内相对路径或 https:// 网址，回车打开',
-            'aria-label': '当前地址，回车打开',
-            onChange: (event) => setArtifactAddressDraft(event.target.value),
-            onKeyDown: (event) => {
-              if (event.key === 'Enter') {
-                event.preventDefault()
-                submitArtifactAddress()
-              } else if (event.key === 'Escape') {
-                event.preventDefault()
-                event.stopPropagation()
-                setArtifactAddressDraft(artifactCurrentAddress)
-              }
-            },
-          }),
-          h('button', {
-            type: 'button',
-            className: `rtn-artifact-icon-btn${artifactCopied ? ' copied' : ''}`,
-            title: artifactCopied ? '已复制' : '复制地址',
-            'aria-label': '复制地址',
-            onClick: copyArtifactAddress,
-          }, artifactCopied ? '✓' : h(CopyIcon)),
-        ),
-        h('div', { className: 'rtn-artifact-address-actions' },
-          h('button', {
-            type: 'button',
-            className: 'rtn-artifact-icon-btn',
-            title: artifactPreview && artifactPreview.kind === 'url' ? '在浏览器打开' : '在资源管理器中打开',
-            'aria-label': artifactPreview && artifactPreview.kind === 'url' ? '在浏览器打开' : '在资源管理器中打开',
-            onClick: openArtifactTarget,
-          }, artifactPreview && artifactPreview.kind === 'url' ? h(GlobeIcon) : h(OpenFolderIcon)),
-          h('button', {
-            type: 'button',
-            className: 'rtn-artifact-icon-btn',
-            title: '刷新',
-            'aria-label': '刷新列表与预览',
-            onClick: refreshArtifacts,
-          }, h(RefreshIcon)),
-          h('button', {
-            type: 'button',
-            className: 'rtn-artifact-icon-btn close',
-            title: '关闭',
-            'aria-label': '关闭预览栏',
-            onClick: closeArtifacts,
-          }, h(CloseIcon)),
-        ),
-      )
-      let previewNode
-      const previewKind = artifactPreview ? artifactPreview.kind : ''
-      const loadingPreview = artifactPreviewLoading || previewKind === 'loading'
-      if (loadingPreview) {
-        previewNode = h('div', { className: 'rtn-artifact-empty' },
-          h('span', { className: 'rtn-artifact-spinner' }),
-          h('strong', null, '读取中…'),
-          h('p', null, '正在打开文件内容'),
-        )
-      } else if (previewKind === 'url' && artifactPreview) {
-        const url = artifactPreview.url
-        const openInBrowser = () => window.open(url, '_blank', 'noopener,noreferrer')
-        previewNode = h('div', { className: 'rtn-artifact-preview rtn-artifact-preview-url' },
-          artifactUrlFailed
-            ? h('div', { className: 'rtn-artifact-empty' },
-              h('span', { className: 'rtn-artifact-big-glyph' }, h(GlobeIcon, { className: 'rtn-artifact-big-icon' })),
-              h('strong', null, '该网页拒绝在预览栏中显示'),
-              h('p', null, '目标站点可能通过 X-Frame-Options 或 CSP 禁止被嵌入；请改为在浏览器中打开。'),
-              h('div', { className: 'rtn-artifact-empty-actions' },
-                h('button', { type: 'button', className: 'rtn-artifact-text-btn primary', onClick: openInBrowser },
-                  h(GlobeIcon), h('span', null, '在浏览器打开')),
-              ),
-            )
-            : h(React.Fragment, null,
-              h('div', { className: 'rtn-artifact-url-notice' },
-                h('span', null, '网页在内嵌预览中打开；若显示空白，通常是站点禁止被嵌入（X-Frame-Options / CSP）。'),
-                h('button', { type: 'button', className: 'rtn-artifact-url-open', onClick: openInBrowser }, '在浏览器打开'),
-              ),
-              h('div', { className: 'rtn-artifact-frame-wrap' },
-                h('iframe', {
-                  key: `url-${artifactUrlNonce}`,
-                  className: 'rtn-artifact-frame rtn-artifact-url-frame',
-                  title: artifactPreview.name || '网页预览',
-                  src: url,
-                  sandbox: 'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals',
-                  referrerPolicy: 'no-referrer',
-                  onError: () => setArtifactUrlFailed(true),
-                }),
-              ),
-            ),
-        )
-      } else if (previewKind === 'html' && artifactPreview) {
-        previewNode = h('div', { className: 'rtn-artifact-preview' },
-          h('div', { className: 'rtn-artifact-preview-head' },
-            h('div', { className: 'rtn-artifact-preview-copy' },
-              h('strong', null, artifactPreview.name || 'HTML 页面'),
-              h('span', null, ['HTML · sandbox 内嵌', artifactPreview.size ? formatBytes(artifactPreview.size) : '', artifactPreview.path || ''].filter(Boolean).join(' · ')),
-            ),
-            h('div', { className: 'rtn-artifact-preview-actions' },
-              h('a', {
-                className: 'rtn-artifact-icon-btn',
-                href: artifactDownloadUrl(artifactPreview.path, artifactPreview.scope || artifactScope),
-                title: '下载 HTML 源文件',
-                'aria-label': '下载 HTML 源文件',
-              }, h(DownloadIcon)),
-            ),
-          ),
-          h('div', { className: 'rtn-artifact-frame-wrap' },
-            h('iframe', {
-              className: 'rtn-artifact-frame rtn-artifact-html-frame',
-              title: artifactPreview.name || 'HTML 预览',
-              srcDoc: artifactPreview.html || '',
-              sandbox: 'allow-scripts allow-popups allow-forms allow-modals',
-              referrerPolicy: 'no-referrer',
-            }),
-          ),
-        )
-      } else if (previewKind === 'pdf' && artifactPreview) {
-        previewNode = h('div', { className: 'rtn-artifact-preview' },
-          h('div', { className: 'rtn-artifact-preview-head' },
-            h('div', { className: 'rtn-artifact-preview-copy' },
-              h('strong', null, artifactPreview.name || 'PDF'),
-              h('span', null, [artifactPreview.office ? 'Office 文档 · 已转为 PDF 预览' : 'PDF 文档', artifactPreview.size ? formatBytes(artifactPreview.size) : '', artifactPreview.path || ''].filter(Boolean).join(' · ')),
-            ),
-            h('div', { className: 'rtn-artifact-preview-actions' },
-              h('a', {
-                className: 'rtn-artifact-icon-btn',
-                href: artifactDownloadUrl(artifactPreview.path, artifactPreview.scope || artifactScope),
-                title: '下载原文件',
-                'aria-label': '下载原文件',
-              }, h(DownloadIcon)),
-            ),
-          ),
-          h('div', { className: 'rtn-artifact-frame-wrap' },
-            h('iframe', {
-              className: 'rtn-artifact-frame rtn-artifact-pdf-frame',
-              title: artifactPreview.name || 'PDF 预览',
-              // `#view=FitH` makes Chrome's built-in viewer fit the page to the
-              // narrow preview column; viewers that ignore the fragment still
-              // load the blob unchanged.
-              src: `${artifactPreview.url}#view=FitH`,
-            }),
-          ),
-          artifactPreview.office
-            ? h('p', { className: 'rtn-artifact-hint' }, 'Office 文档由后端转为 PDF 在预览栏显示；原文件可下载或在资源管理器中打开。')
-            : null,
-        )
-      } else if (previewKind === 'image' && artifactPreview) {
-        previewNode = h('div', { className: 'rtn-artifact-preview' },
-          h('div', { className: 'rtn-artifact-preview-head' },
-            h('div', { className: 'rtn-artifact-preview-copy' },
-              h('strong', null, artifactPreview.name || '图片'),
-              h('span', null, ['图片', artifactPreview.size ? formatBytes(artifactPreview.size) : '', artifactPreview.path || ''].filter(Boolean).join(' · ')),
-            ),
-            h('div', { className: 'rtn-artifact-preview-actions' },
-              h('a', {
-                className: 'rtn-artifact-icon-btn',
-                href: artifactDownloadUrl(artifactPreview.path, artifactPreview.scope || artifactScope),
-                title: '下载图片',
-                'aria-label': '下载图片',
-              }, h(DownloadIcon)),
-            ),
-          ),
-          h('div', { className: 'rtn-artifact-image-wrap' },
-            h('img', {
-              className: 'rtn-artifact-image',
-              src: artifactPreview.url,
-              alt: artifactPreview.name || '图片预览',
-            }),
-          ),
-        )
-      } else if (previewKind === 'text' && artifactPreview) {
-        previewNode = h('div', { className: 'rtn-artifact-preview' },
-          h('div', { className: 'rtn-artifact-preview-head' },
-            h('div', { className: 'rtn-artifact-preview-copy' },
-              h('strong', null, artifactPreview.name || '文本'),
-              h('span', null, ['文本', artifactPreview.size ? formatBytes(artifactPreview.size) : '', artifactPreview.path || ''].filter(Boolean).join(' · ')),
-            ),
-            h('div', { className: 'rtn-artifact-preview-actions' },
-              artifactPreview.path
-                ? h('a', {
-                  className: 'rtn-artifact-icon-btn',
-                  href: artifactDownloadUrl(artifactPreview.path, artifactPreview.scope || artifactScope),
-                  title: '下载文件',
-                  'aria-label': '下载文件',
-                }, h(DownloadIcon))
-                : null,
-            ),
-          ),
-          h('pre', { className: 'rtn-artifact-code' }, artifactPreview.text || '（空文件）'),
-          artifactPreview.truncated
-            ? h('p', { className: 'rtn-artifact-hint' }, '内容较长，预览只显示前 512 KiB；完整文件请下载。')
-            : null,
-        )
-      } else if (previewKind === 'binary' && artifactPreview) {
-        const downloadHref = artifactPreview.path
-          ? artifactDownloadUrl(artifactPreview.path, artifactPreview.scope || artifactScope)
-          : ''
-        previewNode = h('div', { className: 'rtn-artifact-preview' },
-          h('div', { className: 'rtn-artifact-preview-head' },
-            h('div', { className: 'rtn-artifact-preview-copy' },
-              h('strong', null, artifactPreview.name || '文件'),
-              h('span', null, ['二进制文件', artifactPreview.mime || '', artifactPreview.size ? formatBytes(artifactPreview.size) : ''].filter(Boolean).join(' · ')),
-            ),
-          ),
-          h('div', { className: 'rtn-artifact-empty compact' },
-            h('span', { className: 'rtn-artifact-big-glyph' }, h(FileIcon, { className: 'rtn-artifact-big-icon' })),
-            h('strong', null, '暂时无法预览这个文件'),
-            h('p', null, `二进制文件${artifactPreview.mime ? `（${artifactPreview.mime}）` : ''}，可以下载后用本地应用打开。`),
-            h('div', { className: 'rtn-artifact-empty-actions' },
-              downloadHref
-                ? h('a', { className: 'rtn-artifact-text-btn', href: downloadHref, title: '下载文件' },
-                  h(DownloadIcon), h('span', null, '下载'))
-                : null,
-              h('button', { type: 'button', className: 'rtn-artifact-text-btn', onClick: openArtifactTarget },
-                h(OpenFolderIcon), h('span', null, '在资源管理器中打开')),
-            ),
-          ),
-        )
-      } else if (previewKind === 'error' && artifactPreview) {
-        const retryable = artifactPreview.target && artifactPreview.target.path
-        previewNode = h('div', { className: 'rtn-artifact-preview' },
-          h('div', { className: 'rtn-artifact-preview-head' },
-            h('div', { className: 'rtn-artifact-preview-copy' },
-              h('strong', null, artifactPreview.name || '预览失败'),
-              h('span', null, artifactPreview.error || '无法打开这个目标'),
-            ),
-          ),
-          h('div', { className: 'rtn-artifact-empty compact error' },
-            h('span', { className: 'rtn-artifact-big-glyph' }, h(FileIcon, { className: 'rtn-artifact-big-icon' })),
-            h('strong', null, '预览失败'),
-            h('p', null, artifactPreview.error || '请检查路径或稍后重试。'),
-            h('div', { className: 'rtn-artifact-empty-actions' },
-              retryable
-                ? h('button', { type: 'button', className: 'rtn-artifact-text-btn', onClick: refreshArtifacts },
-                  h(RefreshIcon), h('span', null, '重试'))
-                : null,
-              h('button', { type: 'button', className: 'rtn-artifact-text-btn', onClick: openArtifactTarget },
-                h(OpenFolderIcon), h('span', null, '在资源管理器中打开')),
-            ),
-          ),
-        )
-      } else {
-        previewNode = h('div', { className: 'rtn-artifact-empty' },
-          h('span', { className: 'rtn-artifact-big-glyph' },
-            h(ArtifactIcon, { className: 'rtn-artifact-big-icon' }),
-          ),
-          h('strong', null, artifactScope === 'session' && !entries.length ? '本会话还没有产物' : '选择一个文件预览'),
-          h('p', null, artifactScope === 'session' && !entries.length
-            ? (session.rounds && session.rounds.length
-              ? '文件型任务会写入本会话目录；已有项目文件可以切到「工作区」查看，或点上方「对话中的链接」。'
-              : '文件型任务会把结果写入本会话目录，完成后会出现在这里。')
-            : '支持 HTML、Office（转 PDF）、PDF、图片、文本与网页预览；点击消息里的链接也会在这里打开。'),
-        )
-      }
-      return h(React.Fragment, null,
-        h('div', {
-          className: 'rtn-artifact-backdrop',
-          onClick: closeArtifacts,
-        }),
-        h('aside', {
-          className: 'rtn-artifact-sidebar',
-          role: 'complementary',
-          'aria-label': '产物与预览',
-          onClick: (event) => event.stopPropagation(),
-        },
-          h('div', { className: 'rtn-artifact-head' },
-            h('div', { className: 'rtn-artifact-head-copy' },
-              h('div', { className: 'rtn-artifact-kicker' },
-                h(ArtifactIcon, { className: 'rtn-artifact-kicker-icon' }),
-                h('span', null, 'PREVIEW'),
-              ),
-              h('h2', { className: 'rtn-artifact-title' }, '产物与预览'),
-              h('div', { className: 'rtn-artifact-root', title: currentRoot }, `${rootLabel} · ${currentRoot || '—'}`),
-            ),
-          ),
-          addressBar,
-          h('div', { className: 'rtn-artifact-tabs' },
-            h('div', { className: 'rtn-artifact-tab-group', role: 'tablist', 'aria-label': '产物范围' },
-              h('button', {
-                type: 'button',
-                role: 'tab',
-                className: `rtn-artifact-tab${artifactScope === 'session' ? ' active' : ''}`,
-                'aria-selected': artifactScope === 'session',
-                onClick: () => switchArtifactScope('session'),
-              }, '本会话'),
-              h('button', {
-                type: 'button',
-                role: 'tab',
-                className: `rtn-artifact-tab${artifactScope === 'root' ? ' active' : ''}`,
-                'aria-selected': artifactScope === 'root',
-                onClick: () => switchArtifactScope('root'),
-              }, '工作区'),
-            ),
-            h('span', { className: 'rtn-artifact-tab-hint' },
-              artifactScope === 'session'
-                ? '文件型任务默认写入这里'
-                : '查看工作区里的已有项目与历史文件',
-            ),
-          ),
-          h('div', { className: 'rtn-artifact-body' },
-            h('section', { className: 'rtn-artifact-list-pane', 'aria-label': '文件列表与对话链接' },
-              linksSection,
-              h('div', { className: 'rtn-artifact-list-head' },
-                h('div', { className: 'rtn-artifact-crumbs' }, ...crumbs),
-                h('span', { className: 'rtn-artifact-count' },
-                  artifactLoading
-                    ? '读取中'
-                    : (tempEntries.length && !artifactTempOpen
-                      ? `${normalEntries.length} 项 + ${tempEntries.length} 临时`
-                      : `${entries.length} 项`),
-                ),
-              ),
-              h('div', { className: 'rtn-artifact-list' },
-                artifactError
-                  ? h('div', { className: 'rtn-artifact-empty compact' },
-                    h('strong', null, '读取失败'),
-                    h('p', null, artifactError),
-                    h('button', {
-                      type: 'button',
-                      className: 'rtn-artifact-retry',
-                      onClick: () => setArtifactRefreshKey((value) => value + 1),
-                    }, '重试'),
-                  )
-                  : artifactLoading && !entries.length
-                    ? Array.from({ length: 5 }, (_, index) => h('div', { className: 'rtn-artifact-skeleton', key: `skeleton-${index}` }))
-                    : entries.length
-                      ? [...listNodes, tempToggle, ...(artifactTempOpen ? tempNodes : [])]
-                      : h('div', { className: 'rtn-artifact-empty compact' },
-                        h('span', { className: 'rtn-artifact-big-glyph' }, h(FolderIcon, { className: 'rtn-artifact-big-icon' })),
-                        h('strong', null, artifactScope === 'session' ? '本会话目录是空的' : '工作区里还没有文件'),
-                        h('p', null, artifactScope === 'session'
-                          ? '文件型任务会把结果写入这里；也可以切到「工作区」查看已有文件。'
-                          : '在项目组里让成员生成文件后，可在这里查看。'),
-                      ),
-              ),
-              h('div', { className: 'rtn-artifact-foot' },
-                h('span', null, artifactScope === 'session' ? '会话工作区' : '工作区根目录'),
-                h('code', { title: artifactScope === 'session' ? (sessionRoot || '') : currentRoot }, artifactScope === 'session' ? (sessionRoot || '—') : (currentRoot || '—')),
-              ),
-            ),
-            h('section', { className: 'rtn-artifact-preview-pane', 'aria-label': '文件预览' },
-              previewNode,
-            ),
-          ),
-        ),
-      )
-    })()
-
     const deleteSessionTarget = deleteSessionId
       ? sessions.find((item) => item.id === deleteSessionId) || null
       : null
@@ -8775,16 +8485,16 @@ export function createNativeApp(React, options = {}) {
 
     return h(LinkContext.Provider, { value: linkContextValue },
       h(React.Fragment, null,
-      h('style', { dangerouslySetInnerHTML: { __html: styles + legacyStyles } }),
+      h('style', { dangerouslySetInnerHTML: { __html: styles + legacyStyles + onboardingStyles + starStyles + cardCoverStyles } }),
       h('div', {
-        className: `rtn-app${dragActive ? ' rtn-drag-active' : ''}`,
+        className: `rtn-app${themeMode === 'dark' ? ' rtn-star-dark' : themeMode === 'light' ? ' rtn-star-light' : ''}${!sidebarOpen ? ' rtn-sidebar-closed' : ''}${dragActive ? ' rtn-drag-active' : ''}`,
         ref: appRef,
         onDragEnter: handleFileDragEnter,
         onDragOver: handleFileDragOver,
         onDragLeave: handleFileDragLeave,
         onDrop: handleFileDrop,
       },
-        h('div', { className: 'rtn-rail' },
+        !sidebarOpen ? h('div', { className: 'rtn-rail' },
           h('button', {
             type: 'button',
             className: 'rtn-rail-btn',
@@ -8800,15 +8510,45 @@ export function createNativeApp(React, options = {}) {
             'aria-label': '搜索对话',
             onClick: () => setSearchOpen(true),
           }, h(SearchIcon)),
-        ),
+        ) : null,
+        sidebarOpen
+          ? h('div', {
+            className: 'rtn-side-backdrop',
+            'aria-hidden': true,
+            onClick: () => setSidebarOpen(false),
+          })
+          : null,
         sidebarOpen ? h('aside', { className: 'rtn-side' },
-          h('button', { type: 'button', className: 'rtn-new', onClick: () => openCreateDialog('project') }, '＋ 新会话'),
+          h('div', { className: 'rtn-side-brand' },
+            h(StarIcon, { name: 'logo', className: 'rtn-side-brand-mark' }),
+            h('span', { className: 'rtn-side-brand-name' }, '圆桌 AI'),
+            h('button', {
+              type: 'button',
+              className: 'rtn-side-collapse',
+              title: '收起侧边栏',
+              'aria-label': '收起侧边栏',
+              onClick: () => setSidebarOpen(false),
+            }, h(StarIcon, { name: 'side', className: 'rtn-side-collapse-icon' })),
+          ),
+          h('button', { type: 'button', className: 'rtn-new', onClick: () => openCreateDialog('project') },
+            h(StarIcon, { name: 'add', className: 'rtn-new-icon' }),
+            h('span', null, '新会话'),
+          ),
+          h('button', { type: 'button', className: 'rtn-side-link', onClick: () => setSearchOpen(true) },
+            h(SearchIcon, { className: 'rtn-side-icon' }),
+            h('span', null, '搜索历史'),
+          ),
           h('button', { type: 'button', className: 'rtn-side-link', onClick: openCardLibrary },
             h(CardsIcon),
             h('span', null, '成员卡'),
             h('small', null, `${cards.length} 张`),
           ),
-          h('div', { className: 'rtn-debate-group' },
+          h('button', { type: 'button', className: 'rtn-side-link', onClick: () => setSkillManagerOpen(true) },
+            h(StarIcon, { name: 'flow', className: 'rtn-side-icon' }),
+            h('span', null, '技能库'),
+          ),
+          h('div', { className: 'rtn-side-scroll' },
+            h('div', { className: 'rtn-debate-group' },
             h('div', { className: 'rtn-debate-head' },
               h('button', {
                 type: 'button',
@@ -8836,58 +8576,248 @@ export function createNativeApp(React, options = {}) {
               )
               : null,
           ),
-          h('div', { className: 'rtn-side-label' }, '工作区'),
-          h('div', { className: 'rtn-sessions' },
-            ...(projectSessions.length
-              ? projectSessions.map((item) => sessionBlock(item))
-              : [h('p', { className: 'rtn-side-empty', key: 'project-empty' }, '还没有课题组')]),
+            h('div', { className: 'rtn-side-label' }, '项目组'),
+            h('div', { className: 'rtn-sessions' },
+              ...(projectSessions.length
+                ? projectSessions.map((item) => sessionBlock(item))
+                : [h('p', { className: 'rtn-side-empty', key: 'project-empty' }, '还没有课题组')]),
+            ),
           ),
           h('div', { className: 'rtn-side-legacy-foot rtn-legacy-ui rtn-legacy-inline' },
-            h('div', { className: 'sidebar-foot' },
+            h('div', { className: 'rtn-side-foot' },
+              h('div', { className: 'rtn-side-foot-gear' },
               gearMenuOpen
                 ? h('div', { className: 'gear-menu' },
                   h('button', {
                     type: 'button',
-                    className: 'menu-item',
+                    className: 'menu-item rtn-gear-menu-item',
                     onClick: () => {
                       setGearMenuOpen(false)
                       openSettings()
                     },
-                  }, 'API 设置'),
+                  }, h(StarIcon, { name: 'gear', className: 'rtn-gear-menu-icon' }), h('span', null, 'API 设置')),
                 )
                 : null,
               h('button', {
                 id: 'rtn-settings-gear',
                 type: 'button',
-                className: 'ghost gear',
+                className: 'rtn-side-foot-btn',
                 title: '设置',
                 'aria-expanded': gearMenuOpen,
                 onClick: () => setGearMenuOpen((open) => !open),
-              }, h(SettingsIcon)),
+              }, h(SettingsIcon, { className: 'rtn-foot-icon' }), h('span', null, '设置')),
+              ),
+              h('button', {
+                type: 'button',
+                className: 'rtn-side-foot-btn rtn-theme-toggle',
+                title: '切换明暗',
+                'aria-label': '切换明暗',
+                onClick: toggleTheme,
+              }, h(StarIcon, { name: 'moon', className: 'rtn-foot-icon' })),
             ),
           ),
         ) : null,
         h('main', { className: `rtn-main${sessionRounds.length > 1 ? ' rtn-has-history' : ''}` },
           h('div', { className: 'rtn-top' },
-            h('span', { className: 'rtn-top-title' }, session?.title || '圆桌ai'),
+            h('div', { className: 'rtn-top-heading' },
+              h('span', { className: 'rtn-top-title' }, session?.title || '圆桌ai'),
+              session
+                ? h('span', { className: 'rtn-top-badge' }, session.architecture === 'peer' ? '辩论会' : '项目组')
+                : null,
+            ),
             h('div', { className: 'rtn-top-actions' },
               session
                 ? h('button', {
                   type: 'button',
-                  className: `rtn-artifact-btn${artifactOpen ? ' active' : ''}`,
+                  className: 'rtn-top-action',
+                  title: runningNow ? '请先停止本轮再修改设置' : '对话设置',
+                  'aria-label': '对话设置',
+                  disabled: runningNow,
+                  onClick: openSessionSettings,
+                }, h(StarIcon, { name: 'team', className: 'rtn-top-action-icon' }))
+                : null,
+              session
+                ? h('button', {
+                  type: 'button',
+                  className: `rtn-top-action rtn-artifact-btn${artifactOpen ? ' active' : ''}`,
                   'aria-expanded': artifactOpen,
-                  'aria-label': artifactOpen ? '收起产物与预览' : '打开产物与预览',
-                  title: '查看本会话产物与工作区文件',
-                  onClick: () => (artifactOpen ? closeArtifacts() : openArtifacts()),
+                  'aria-haspopup': 'dialog',
+                  'aria-label': artifactOpen ? '收起本会话产物' : '打开本会话产物',
+                  title: '查看本会话产物（Harness 原生预览）',
+                  onClick: toggleArtifacts,
                 },
                   h(ArtifactIcon, { className: 'rtn-artifact-btn-icon' }),
                 )
                 : null,
+              session
+                ? h('button', {
+                  type: 'button',
+                  className: 'rtn-top-action rtn-top-more',
+                  title: '更多操作',
+                  'aria-label': '更多操作',
+                  'aria-haspopup': 'menu',
+                  'aria-expanded': topMenuOpen,
+                  onClick: () => setTopMenuOpen((open) => !open),
+                }, h(StarIcon, { name: 'dots', className: 'rtn-top-action-icon' }))
+                : null,
             ),
+            topMenuOpen && session
+              ? h('div', { className: 'rtn-top-menu', role: 'menu' },
+                h('button', {
+                  type: 'button',
+                  className: 'rtn-top-menu-item',
+                  role: 'menuitem',
+                  disabled: runningNow,
+                  onClick: () => {
+                    setTopMenuOpen(false)
+                    openSessionSettings()
+                  },
+                }, h(StarIcon, { name: 'team', className: 'rtn-top-menu-icon' }), h('span', null, '对话设置')),
+                h('button', {
+                  type: 'button',
+                  className: 'rtn-top-menu-item',
+                  role: 'menuitem',
+                  onClick: () => {
+                    setTopMenuOpen(false)
+                    setRenameSessionId(session.id)
+                  },
+                }, h(StarIcon, { name: 'paper', className: 'rtn-top-menu-icon' }), h('span', null, '重命名')),
+                h('button', {
+                  type: 'button',
+                  className: 'rtn-top-menu-item',
+                  role: 'menuitem',
+                  onClick: () => {
+                    setTopMenuOpen(false)
+                    openCardLibrary()
+                  },
+                }, h(StarIcon, { name: 'cards', className: 'rtn-top-menu-icon' }), h('span', null, '成员卡')),
+                h('button', {
+                  type: 'button',
+                  className: 'rtn-top-menu-item',
+                  role: 'menuitem',
+                  onClick: () => {
+                    setTopMenuOpen(false)
+                    openSettings()
+                  },
+                }, h(StarIcon, { name: 'gear', className: 'rtn-top-menu-icon' }), h('span', null, 'API 设置')),
+                h('button', {
+                  type: 'button',
+                  className: 'rtn-top-menu-item',
+                  role: 'menuitem',
+                  onClick: () => {
+                    setTopMenuOpen(false)
+                    toggleTheme()
+                  },
+                }, h(StarIcon, { name: 'moon', className: 'rtn-top-menu-icon' }), h('span', null, '切换明暗')),
+                h('button', {
+                  type: 'button',
+                  className: 'rtn-top-menu-item danger',
+                  role: 'menuitem',
+                  disabled: runningNow,
+                  onClick: () => {
+                    setTopMenuOpen(false)
+                    requestDeleteSession(session.id)
+                  },
+                }, h(StarIcon, { name: 'trash', className: 'rtn-top-menu-icon' }), h('span', null, '删除会话')),
+              )
+              : null,
+            artifactOpen && session
+              ? h('div', {
+                className: 'rtn-artifact-pop',
+                role: 'dialog',
+                'aria-label': '本会话产物',
+                'aria-busy': artifactLoading || undefined,
+              },
+                h('div', { className: 'rtn-artifact-pop-head' },
+                  h('div', { className: 'rtn-artifact-pop-copy' },
+                    h('span', { className: 'rtn-artifact-pop-kicker' },
+                      h(ArtifactIcon, { className: 'rtn-artifact-pop-kicker-icon' }),
+                      '本会话产物',
+                    ),
+                    h('code', {
+                      className: 'rtn-artifact-pop-root',
+                      title: artifactRoot || sessionWorkspace,
+                    }, artifactRoot || sessionWorkspace || '—'),
+                  ),
+                  h('button', {
+                    type: 'button',
+                    className: 'rtn-artifact-pop-close',
+                    title: '关闭产物列表',
+                    'aria-label': '关闭产物列表',
+                    onClick: closeArtifacts,
+                  }, h(StarIcon, { name: 'close', className: 'rtn-artifact-pop-close-icon' })),
+                ),
+                artifactDir
+                  ? h('div', { className: 'rtn-artifact-pop-crumbs' },
+                    h('button', {
+                      type: 'button',
+                      className: 'rtn-artifact-pop-back',
+                      title: '返回上级目录',
+                      onClick: () => { void loadArtifactDir(parentDirectoryOf(artifactDir)) },
+                    }, h(StarIcon, { name: 'back', className: 'rtn-artifact-pop-back-icon' }), '返回上级'),
+                    h('span', { className: 'rtn-artifact-pop-dir', title: artifactDir }, artifactDir),
+                  )
+                  : null,
+                h('div', { className: 'rtn-artifact-pop-list' },
+                  artifactLoading
+                    ? h('div', { className: 'rtn-artifact-pop-empty' }, '正在读取产物…')
+                    : artifactError
+                      ? h('div', { className: 'rtn-artifact-pop-empty error', role: 'alert' }, artifactError)
+                      : artifactEntries.length
+                        ? artifactEntries.map((entry) => {
+                          const isDir = entry.type === 'dir'
+                          const relative = entry.path || entry.name || ''
+                          return h('button', {
+                            type: 'button',
+                            key: relative || entry.name,
+                            className: `rtn-artifact-pop-row${isDir ? ' is-dir' : ''}`,
+                            title: isDir
+                              ? `打开文件夹 ${entry.name || ''}`
+                              : `用 Harness 原生预览打开 ${entry.name || ''}`,
+                            disabled: !isDir && artifactBusy,
+                            onClick: () => {
+                              if (isDir) void loadArtifactDir(relative)
+                              else void openArtifactEntry(entry)
+                            },
+                          },
+                            h('span', { className: 'rtn-artifact-pop-glyph' },
+                              h(StarIcon, {
+                                name: isDir ? 'folder' : 'paper',
+                                className: 'rtn-artifact-pop-row-icon',
+                              }),
+                            ),
+                            h('span', { className: 'rtn-artifact-pop-name' }, entry.name || '未命名'),
+                            h('span', { className: 'rtn-artifact-pop-meta' },
+                              isDir ? '文件夹' : (entry.size ? formatBytes(entry.size) : '文件'),
+                            ),
+                            h(StarIcon, { name: 'next', className: 'rtn-artifact-pop-arrow' }),
+                          )
+                        })
+                        : h('div', { className: 'rtn-artifact-pop-empty' },
+                          h('strong', null, '本会话还没有产物'),
+                          h('span', null, '文件型任务会把结果写入圆桌会话目录，完成后出现在这里。'),
+                        ),
+                ),
+                h('div', { className: 'rtn-artifact-pop-foot' },
+                  artifactEntries.length
+                    ? `${artifactEntries.length} 项 · 点文件用 Harness 原生预览打开`
+                    : '仅显示当前圆桌会话的产物',
+                ),
+              )
+              : null,
           ),
           h('div', {
             className: 'rtn-chat',
             ref: chatRef,
+            onWheel: (event) => {
+              // Stop following immediately on an upward mouse-wheel gesture.
+              // Waiting for the next scroll event would let a token update in the
+              // same frame yank the transcript back to the bottom.
+              if (event.deltaY < 0) {
+                stickRef.current = false
+                setStick(false)
+              }
+            },
             onScroll: (event) => {
               const node = event.currentTarget
               const next = node.scrollHeight - node.scrollTop - node.clientHeight < 90
@@ -8901,39 +8831,42 @@ export function createNativeApp(React, options = {}) {
                 ...sessionRounds.map((round, index) => round.project ? projectRound(round, index) : peerRound(round, index)),
               )
               : h('div', { className: 'rtn-chat-inner rtn-chat-empty rtn-legacy-ui rtn-legacy-inline' },
-                h('div', { className: `empty ${emptyArchitecture}` },
-                  h('div', { className: 'empty-hero' },
-                    h('div', { className: 'empty-emblem' },
-                      emptyArchitecture === 'project'
-                        ? h(ProjectIcon, { className: 'ui-icon' })
-                        : h(DebateIcon, { className: 'ui-icon' }),
-                    ),
-                    h('div', { className: 'empty-copy' },
-                      h('div', { className: 'empty-kicker' },
-                        emptyArchitecture === 'project' ? 'PROJECT WORKFLOW' : 'ROUNDTABLE DEBATE',
-                      ),
-                      h('h2', { className: 'empty-title' },
-                        emptyArchitecture === 'project' ? '项目组' : '辩论会',
-                      ),
-                      h('p', { className: 'empty-desc' },
-                        emptyArchitecture === 'project'
-                          ? '主管智能体接收复杂任务后自动拆解，并分发给不同 Worker 协作完成。适合需要分步执行、多方配合的复杂问题（研究、规划、方案落地等）。你只需提出目标，系统会组织分工与推进。'
-                          : '多个智能体围绕同一议题展开讨论。你可以自定义入座成员、分配角色，适合观点碰撞、方案对比、多角度推演。',
-                      ),
-                    ),
+                h('div', { className: `star-empty ${emptyArchitecture}` },
+                  h('img', {
+                    className: 'star-empty-art',
+                    src: `${assetBase}/assets/table.svg`,
+                    alt: '圆桌星图',
+                    draggable: false,
+                  }),
+                  h('div', { className: 'star-empty-kicker' },
+                    emptyArchitecture === 'project' ? 'ROUNDTABLE / PROJECT' : 'ROUNDTABLE / DEBATE',
                   ),
-                  h('div', { className: 'empty-seat-row' },
+                  h('h1', { className: 'star-empty-title' },
+                    emptyArchitecture === 'project' ? '想和团队一起完成什么？' : '今天要讨论什么？',
+                  ),
+                  h('p', { className: 'star-empty-desc' },
+                    emptyArchitecture === 'project'
+                      ? '主管负责拆解任务，每项工作完成后单独验收。'
+                      : '成员依次陈述观点，主持人总结分歧。',
+                  ),
+                  h('div', { className: 'star-empty-members' },
                     members.length
                       ? [
-                        h('span', { className: 'empty-seats-label', key: 'label' }, '已入座'),
-                        ...members.map((member) => h('span', {
-                          className: 'empty-seat',
-                          key: member.id,
-                          title: member.model || '',
-                        },
-                          h('i', { className: 'dot', style: { background: member.color || undefined } }),
-                          member.label || member.id,
-                        )),
+                        h('div', { className: 'star-empty-seats', key: 'seats' },
+                          ...members.map((member) => h('span', {
+                            className: 'star-empty-seat',
+                            key: member.id,
+                            title: member.model || '',
+                          },
+                            h('i', { style: { background: member.color || undefined } }),
+                            member.label || member.id,
+                          )),
+                        ),
+                        h('button', {
+                          type: 'button',
+                          className: 'star-empty-adjust',
+                          onClick: openSessionSettings,
+                        }, h(StarIcon, { name: 'team', className: 'star-empty-adjust-icon' }), h('span', null, '调整成员')),
                       ]
                       : h('span', { className: 'empty-warning' },
                         rows.length
@@ -8941,7 +8874,7 @@ export function createNativeApp(React, options = {}) {
                           : '先在「API 设置」里配好 Key，再开始。',
                       ),
                   ),
-                  h('p', { className: 'empty-hint' },
+                  h('p', { className: 'star-empty-hint' },
                     emptyArchitecture === 'project'
                       ? '在下面提出目标，主管会组织分工与推进；想换人就在「对话设置」里调整。'
                       : '在下面提出议题，成员会轮流发言，主持人最后汇总；想换人就在「对话设置」里调整。',
@@ -8992,6 +8925,8 @@ export function createNativeApp(React, options = {}) {
             : null,
           h('div', { className: 'rtn-composer-wrap' },
             h('div', { className: 'rtn-composer-inner rtn-legacy-ui rtn-legacy-inline' },
+              storageFailed ? h('div', { className: 'error', role: 'alert' }, '本地会话保存失败，刷新后可能丢失新内容。请先复制重要结果并检查本地存储空间。') : null,
+              draft.pending ? h('div', { className: 'note', role: 'status' }, '正在解析附件…') : null,
               error ? h('div', { className: 'error', role: 'alert' }, error) : null,
               h('footer', { className: 'composer' },
                 h('div', { className: 'composer-box rtn-composer-harness' },
@@ -9038,13 +8973,20 @@ export function createNativeApp(React, options = {}) {
                     )
                     : null,
                   h('div', { className: 'rtn-composer-input' },
+                    canSteer && guidanceNotice
+                      ? h('div', { className: 'rtn-steer-note', role: 'status' }, guidanceNotice)
+                      : null,
                     h('textarea', {
                       ref: inputRef,
                       className: 'rtn-composer-textarea',
                       value: input,
                       rows: 1,
-                      disabled: runningNow || !booted,
-                      placeholder: '提问、想象、构建任何事物…',
+                      disabled: !booted || (runningNow && !canSteer),
+                      placeholder: canSteer
+                        ? (input.trim() ? '按 Enter 或点 ↑ 追加要求；■ 停止本轮…' : '执行中可输入补充要求，Enter 追加；■ 停止本轮')
+                        : (emptyArchitecture === 'project'
+                          ? '输入目标，或按 / 选择技能…'
+                          : '输入议题，或按 / 选择技能…'),
                       'aria-expanded': String(slashVisible),
                       'aria-haspopup': 'listbox',
                       onChange: (event) => {
@@ -9061,6 +9003,7 @@ export function createNativeApp(React, options = {}) {
                       },
                       onPaste: handleComposerPaste,
                       onKeyDown: (event) => {
+                        if (isComposing(event)) return
                         if (slashVisible) {
                           if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
                             event.preventDefault()
@@ -9077,7 +9020,7 @@ export function createNativeApp(React, options = {}) {
                             setSlashMenuOpen(false)
                             return
                           }
-                          if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+                          if (event.key === 'Enter' && !event.shiftKey) {
                             if (slashItems.length) {
                               event.preventDefault()
                               selectSlashItem(slashItems[slashActiveIndex])
@@ -9086,9 +9029,9 @@ export function createNativeApp(React, options = {}) {
                             setSlashMenuOpen(false)
                           }
                         }
-                        if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+                        if (event.key === 'Enter' && !event.shiftKey) {
                           event.preventDefault()
-                          sendQuestion()
+                          if (sendActive || steerActive) sendQuestion()
                         }
                       },
                     }),
@@ -9106,7 +9049,7 @@ export function createNativeApp(React, options = {}) {
                         setSlashMenuOpen(false)
                         setAttachMenuOpen((open) => !open)
                       },
-                    }, '＋'),
+                    }, h(StarIcon, { name: 'attach', className: 'rtn-composer-icon' })),
                     harnessOptions.length
                       ? h('div', { className: 'rtn-permission' },
                         h('button', {
@@ -9123,7 +9066,7 @@ export function createNativeApp(React, options = {}) {
                             setPermissionMenuOpen((open) => !open)
                           },
                         },
-                          h(PermissionIcon, { value: activeHarnessPermission }),
+                          h(StarIcon, { name: 'lock', className: 'rtn-composer-icon' }),
                           h('span', { className: 'rtn-permission-label' },
                             activeHarnessOption
                               ? (HARNESS_PERMISSION_LABELS[activeHarnessOption.value]
@@ -9163,21 +9106,35 @@ export function createNativeApp(React, options = {}) {
                       : null,
                     h('span', { className: 'rtn-composer-spacer' }),
                     runningNow
-                      ? h('button', {
-                        type: 'button',
-                        className: `send-btn stop${stopping ? ' stopping' : ''}`,
-                        title: stopping ? '正在停止本轮…' : '停止本轮生成',
-                        'aria-label': stopping ? '正在停止本轮' : '停止本轮生成',
-                        'aria-disabled': String(stopping),
-                        onClick: requestStop,
-                      }, h(StopIcon, { className: 'send-stop-icon' }))
+                      ? h(React.Fragment, null,
+                        canSteer && input.trim().length > 0
+                          ? h('button', {
+                            type: 'button',
+                            className: `send-btn steer${steerActive ? ' active' : ''}`,
+                            title: '追加要求（Enter，将在下一步生效）',
+                            'aria-label': '追加要求',
+                            'aria-disabled': String(!steerActive),
+                            disabled: !steerActive,
+                            onClick: sendQuestion,
+                          }, h(StarIcon, { name: 'up', className: 'send-icon' }))
+                          : null,
+                        h('button', {
+                          type: 'button',
+                          className: `send-btn stop${stopping ? ' stopping' : ''}`,
+                          title: stopping ? '正在停止本轮…' : '停止本轮生成',
+                          'aria-label': stopping ? '正在停止本轮' : '停止本轮生成',
+                          'aria-disabled': String(stopping),
+                          disabled: stopping,
+                          onClick: requestStop,
+                        }, h(StopIcon, { className: 'send-stop-icon' })))
                       : h('button', {
                         type: 'button',
                         className: `send-btn${sendActive ? ' active' : ''}`,
                         'aria-label': '发送',
                         'aria-disabled': String(!sendActive),
+                        disabled: !sendActive,
                         onClick: sendQuestion,
-                      }, '↑'),
+                      }, h(StarIcon, { name: 'up', className: 'send-icon' })),
                   ),
                   slashVisible
                     ? h('div', { className: 'rtn-slash-menu', role: 'listbox', 'aria-label': 'Skill 指令' },
@@ -9229,7 +9186,7 @@ export function createNativeApp(React, options = {}) {
                           setAttachMenuOpen(false)
                           fileInputRef.current?.click()
                         },
-                      }, '上传文件'),
+                      }, h(StarIcon, { name: 'paper', className: 'rtn-menu-icon' }), h('span', null, '上传文件')),
                       h('button', {
                         type: 'button',
                         className: 'menu-item',
@@ -9238,7 +9195,7 @@ export function createNativeApp(React, options = {}) {
                           setAttachMenuOpen(false)
                           imageInputRef.current?.click()
                         },
-                      }, '图片'),
+                      }, h(StarIcon, { name: 'attach', className: 'rtn-menu-icon' }), h('span', null, '图片')),
                     )
                     : null,
                   h('input', {
@@ -9274,7 +9231,7 @@ export function createNativeApp(React, options = {}) {
                       'aria-expanded': traceOpen,
                       title: '查看任务计划与执行过程',
                       onClick: toggleTrace,
-                    }, '轨迹')
+                    }, h(StarIcon, { name: 'flow', className: 'rtn-status-icon' }), h('span', null, '轨迹'))
                     : null,
                   runningNow
                     ? h('span', { className: `status-item rtn-status-busy${stopping ? ' stopping' : ''}` },
@@ -9310,6 +9267,7 @@ export function createNativeApp(React, options = {}) {
                       h('span', null, `上下文 ${contextPct}`),
                     ),
                   ),
+                  h('span', { className: 'rtn-status-hint' }, 'Enter 发送　Shift + Enter 换行'),
                 ),
               ),
             ),
@@ -9353,7 +9311,6 @@ export function createNativeApp(React, options = {}) {
             h('span', { className: 'rtn-image-lightbox-name' }, imagePreview.name || '图片'),
           )
           : null,
-        artifactSidebarNode,
         traceOpen && hasTrace
           ? h(LegacyTracePanel, {
             key: 'trace-panel',
@@ -9442,6 +9399,16 @@ export function createNativeApp(React, options = {}) {
             busy: Boolean(deleteSessionTarget && (deleteSessionTarget.rounds || []).some(roundIsRunning)),
             onCancel: () => setDeleteSessionId(''),
             onConfirm: () => removeSession(deleteSessionTarget.id),
+          })
+          : null,
+        onboardingOpen && booted
+          ? h(OnboardingGuide, {
+            key: 'onboarding-guide',
+            assetBase,
+            paused: settingsOpen,
+            onOpenApi: () => openSettings(),
+            onOpenCards: () => closeOnboarding(openCardLibrary),
+            onDone: () => closeOnboarding(),
           })
           : null,
       ),

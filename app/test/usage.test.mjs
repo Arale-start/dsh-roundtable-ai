@@ -54,6 +54,23 @@ test('aggregates a project round across plan, tasks, verification and synthesis'
   assert.equal(summary.cost.approximate, true)
 })
 
+test('does not double-count an aborted final aggregate usage', () => {
+  const round = {
+    project: {
+      leadLabel: '主管',
+      leadModel: 'deepseek-flash',
+      planUsage: usage(100, 20),
+      verifyUsage: [usage(50, 5)],
+      tasks: [{ workerId: 'a', workerLabel: '甲', workerModel: 'gpt-5.2', usage: usage(500, 10) }],
+      final: { ok: false, aborted: true, stopped: true, usage: usage(650, 35) },
+    },
+  }
+  const summary = roundUsage(round, [])
+  assert.equal(summary.totals.requests, 3)
+  assert.equal(summary.totals.input, 650)
+  assert.equal(summary.totals.output, 35)
+})
+
 test('session usage sums rounds and includes host/answer usage', () => {
   const round = {
     answers: [

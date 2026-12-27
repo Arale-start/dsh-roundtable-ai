@@ -47,6 +47,7 @@ if (-not $dsh) {
 
 Write-Host "Installing Roundtable AI (dsh-roundtable-ai) into DSH profile '$ProfileName' ..."
 & $dsh plugin --profile $ProfileName add $spec
+if ($LASTEXITCODE -ne 0) { throw "DSH plugin add failed (exit $LASTEXITCODE)." }
 
 $dshHome = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $HOME '.dsh' }
 $profileManifest = Join-Path $dshHome "profiles\$ProfileName\package.json"

@@ -8,7 +8,7 @@
 import { selectProviders } from './roster.js'
 import { messagesForSeat, roundMessages } from './roundtable.js'
 import { resolveCardSkills } from './skills.js'
-import { toolCallInfo } from './tool-events.js'
+import { appendToolResults } from './tool-events.js'
 import { looksLikeRawToolMarkup } from '../public/tool-markup.js'
 
 export { looksLikeRawToolMarkup }
@@ -17,8 +17,283 @@ export const LIMITS = Object.freeze({
   /** Older messages are dropped from the wire, not from the UI. */
   maxMessages: 60,
   maxChars: 16_000,
+  /** @deprecated Legacy fixed cap; the dynamic policy lives in TIMEOUT_DEFAULTS. */
   timeoutMs: 120_000,
 })
+
+// ---------------------------------------------------------------------------
+// Dynamic model-request timeout policy
+//
+// One fixed deadline from request start is wrong in both directions: a healthy
+// answer can stream for minutes (and gets cut), while a request that never
+// produces a byte hangs just as long. Each model request ("hop") now gets three
+// independent deadlines:
+//
+//   firstResponseMs  request start -> first effective response. Streaming: the
+//                    first parsed data payload. Non-stream: the first body
+//                    chunk (a buffered provider sends headers + body together
+//                    after generating the whole answer).
+//   idleMs           after the first response, the maximum gap without progress.
+//                    Data / reasoning / tool-call payloads reset it; blank lines
+//                    and SSE keep-alive comments do not count as progress.
+//   totalMs          hard budget for the whole hop; never reset by progress.
+//
+// Tool execution happens between hops and is charged to none of the three;
+// every hop gets a fresh watchdog. A legacy numeric `timeoutMs` still works and
+// applies to all three deadlines, reproducing the old whole-request cap.
+// ---------------------------------------------------------------------------
+
+export const TIMEOUT_DEFAULTS = Object.freeze({
+  firstResponseMs: 30_000,
+  idleMs: 45_000,
+  totalMs: 300_000,
+})
+
+/**
+ * Non-stream requests only produce their first observable output when the body
+ * arrives: buffered providers send headers and body together after generating
+ * the whole answer. A 30s "first token" budget would therefore cut healthy long
+ * verifier/summary answers, so keep the previous 120s grace for that default.
+ * An explicit firstResponseMs (or legacy timeoutMs) still overrides it.
+ */
+export const NON_STREAM_FIRST_RESPONSE_MS = 120_000
+
+const TIMEOUT_KEYS = Object.freeze(['timeoutMs', 'timeoutPolicy', 'timeouts', 'firstResponseMs', 'idleMs', 'totalMs'])
+
+function positiveMs(value) {
+  const number = Number(value)
+  return Number.isFinite(number) && number > 0 ? Math.max(1, Math.trunc(number)) : 0
+}
+
+function groupedTimeout(options) {
+  for (const key of ['timeoutPolicy', 'timeouts', 'timeoutMs']) {
+    const value = options[key]
+    if (value && typeof value === 'object' && !Array.isArray(value)) return value
+  }
+  return {}
+}
+
+/**
+ * Normalize the timeout options accepted by callProvider / streamProvider /
+ * ask / askStream. Precedence: top-level firstResponseMs / idleMs / totalMs,
+ * then a grouped object (`timeoutPolicy`, `timeouts`, or an object `timeoutMs`),
+ * then a numeric legacy `timeoutMs` (applied to all three deadlines, i.e. the
+ * old "one cap for the whole request" behavior), then the defaults.
+ *
+ * @param {Record<string, any>} [options]
+ * @param {{ nonStream?: boolean }} [kind]
+ * @returns {{ firstResponseMs: number, idleMs: number, totalMs: number }}
+ */
+export function resolveTimeoutPolicy(options = {}, { nonStream = false } = {}) {
+  const source = options && typeof options === 'object' ? options : {}
+  const grouped = groupedTimeout(source)
+  const legacy = positiveMs(source.timeoutMs)
+  const pick = (...values) => {
+    for (const value of values) {
+      const ms = positiveMs(value)
+      if (ms) return ms
+    }
+    return 0
+  }
+  return {
+    firstResponseMs: pick(source.firstResponseMs, grouped.firstResponseMs, legacy)
+      || (nonStream ? NON_STREAM_FIRST_RESPONSE_MS : TIMEOUT_DEFAULTS.firstResponseMs),
+    idleMs: pick(source.idleMs, grouped.idleMs, legacy) || TIMEOUT_DEFAULTS.idleMs,
+    totalMs: pick(source.totalMs, grouped.totalMs, legacy) || TIMEOUT_DEFAULTS.totalMs,
+  }
+}
+
+/** Copy the timeout-related keys so request wrappers forward them verbatim. */
+export function timeoutOptionsOf(options) {
+  const source = options && typeof options === 'object' ? options : {}
+  const out = {}
+  for (const key of TIMEOUT_KEYS) {
+    if (source[key] !== undefined) out[key] = source[key]
+  }
+  return out
+}
+
+/** User-facing timeout text; every variant contains "超时" for legacy classifiers. */
+export function timeoutErrorMessage(kind, policy) {
+  const duration = (value) => {
+    const ms = Number(value)
+    if (!Number.isFinite(ms) || ms <= 0) return '0 秒'
+    if (ms < 1_000) return `${Math.max(1, Math.round(ms))} 毫秒`
+    const number = ms / 1000
+    return Number.isInteger(number) ? `${number} 秒` : `${Math.round(number * 10) / 10} 秒`
+  }
+  if (kind === 'first-response') {
+    return `模型首响应超时：${duration(policy && policy.firstResponseMs)}内没有收到有效输出`
+  }
+  if (kind === 'idle') {
+    return `模型生成停滞超时：${duration(policy && policy.idleMs)}内没有新的输出或工具进展`
+  }
+  if (kind === 'total') {
+    return `模型请求总预算超时：已超过 ${duration(policy && policy.totalMs)}上限`
+  }
+  return '模型请求超时'
+}
+
+function abortError() {
+  const error = new Error('This operation was aborted')
+  error.name = 'AbortError'
+  error.code = 'ABORT_ERR'
+  return error
+}
+
+/**
+ * Await `promise`, but reject as soon as `signal` aborts. This keeps timeouts
+ * reliable even for a fake fetch/stream that ignores `fetch`'s AbortSignal.
+ */
+export function raceAbort(promise, signal) {
+  const target = Promise.resolve(promise)
+  if (!signal) return target
+  if (signal.aborted) {
+    // The caller will only see the abort error. Still attach a handler to the
+    // original promise: if it rejects later (a fetch that saw the abort), it
+    // would otherwise surface as an unhandled rejection.
+    target.catch(() => {})
+    return Promise.reject(abortError())
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(abortError())
+    signal.addEventListener('abort', onAbort, { once: true })
+    target.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
+  })
+}
+
+/**
+ * One watchdog per model-request hop. It never fires while effective progress
+ * is arriving (until totalMs), resets idle on every progress() call, and
+ * remembers why it fired so callers can tell a first-response stall from a
+ * mid-stream stall and from the hard budget.
+ *
+ * @param {{ firstResponseMs: number, idleMs: number, totalMs: number }} policy
+ * @param {(kind: 'first-response' | 'idle' | 'total') => void} [onTimeout]
+ */
+export function createTimeoutWatchdog(policy, onTimeout) {
+  const startedAt = Date.now()
+  const firstResponseMs = positiveMs(policy && policy.firstResponseMs) || TIMEOUT_DEFAULTS.firstResponseMs
+  const idleMs = positiveMs(policy && policy.idleMs) || TIMEOUT_DEFAULTS.idleMs
+  const totalMs = positiveMs(policy && policy.totalMs) || TIMEOUT_DEFAULTS.totalMs
+  let firstSeen = false
+  let fired = ''
+  let disposed = false
+  let firstTimer = null
+  let idleTimer = null
+  let totalTimer = null
+
+  const clearFirst = () => {
+    if (firstTimer) {
+      clearTimeout(firstTimer)
+      firstTimer = null
+    }
+  }
+  const clearIdle = () => {
+    if (idleTimer) {
+      clearTimeout(idleTimer)
+      idleTimer = null
+    }
+  }
+  const clearAll = () => {
+    clearFirst()
+    clearIdle()
+    if (totalTimer) {
+      clearTimeout(totalTimer)
+      totalTimer = null
+    }
+  }
+  const fire = (kind) => {
+    if (disposed || fired || (kind === 'first-response' && firstSeen)) return
+    fired = kind
+    clearAll()
+    if (typeof onTimeout === 'function') {
+      try {
+        onTimeout(kind)
+      } catch {
+        /* a listener error must not hide the timeout */
+      }
+    }
+  }
+  const armIdle = () => {
+    clearIdle()
+    if (!disposed && !fired) idleTimer = setTimeout(() => fire('idle'), idleMs)
+  }
+
+  // Both deadlines run from request start; whichever is tighter fires first.
+  firstTimer = setTimeout(() => fire('first-response'), firstResponseMs)
+  totalTimer = setTimeout(() => fire('total'), totalMs)
+
+  return {
+    /** Call on every effective data/reasoning/tool payload. */
+    progress() {
+      if (disposed || fired) return
+      if (Date.now() - startedAt >= totalMs) {
+        fire('total')
+        return
+      }
+      if (!firstSeen) {
+        firstSeen = true
+        clearFirst()
+      }
+      armIdle()
+    },
+    dispose() {
+      disposed = true
+      clearAll()
+    },
+    /** '' while running; 'first-response' | 'idle' | 'total' after firing. */
+    get timeoutKind() { return fired },
+    get firstSeen() { return firstSeen },
+  }
+}
+
+/**
+ * Read a response body as text. For real fetch streams this feeds the watchdog
+ * on every chunk so a non-stream body that keeps delivering data is not cut by
+ * the idle timer; `raceAbort` makes timeout/cancel work for streams that do not
+ * wire `fetch`'s AbortSignal themselves.
+ */
+export async function readResponseText(response, { signal, watchdog } = {}) {
+  const body = response && response.body
+  if (!body || typeof body.getReader !== 'function') {
+    const text = await raceAbort(response.text(), signal)
+    if (watchdog) watchdog.progress()
+    return text
+  }
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let text = ''
+  try {
+    for (;;) {
+      const chunk = await raceAbort(reader.read(), signal)
+      if (chunk.done) {
+        text += decoder.decode()
+        break
+      }
+      const value = chunk.value
+      if (typeof value === 'string') text += value
+      else if (value) text += decoder.decode(value, { stream: true })
+      if (watchdog) watchdog.progress()
+    }
+  } finally {
+    try {
+      await reader.cancel()
+    } catch {
+      /* already closed */
+    }
+  }
+  return text
+}
 
 /**
  * Fold a provider's `usage` object into the four numbers the UI cares about.
@@ -189,7 +464,7 @@ export function networkErrorText(error) {
 }
 
 function abortedResultText() {
-  return '已中止：另一项 API 调用失败，本轮已停止。'
+  return '本轮已停止，后续调用已取消。'
 }
 
 export const RAW_TOOL_MARKUP_ERROR =
@@ -250,13 +525,19 @@ export function buildToolFinalizeMessages(initialMessages, toolLog) {
  * @param {import('./roster.js').Provider} provider
  * @param {{
  *   messages: any[],
- *   timeoutMs?: number,
+ *   timeoutMs?: number | { firstResponseMs?: number, idleMs?: number, totalMs?: number },
+ *   firstResponseMs?: number,
+ *   idleMs?: number,
+ *   totalMs?: number,
+ *   timeoutPolicy?: { firstResponseMs?: number, idleMs?: number, totalMs?: number },
+ *   timeouts?: { firstResponseMs?: number, idleMs?: number, totalMs?: number },
  *   fetchImpl?: typeof fetch,
  *   tools?: any[],
  *   toolExecutor?: (call: {id: string, name: string, arguments: string}) => Promise<{text: string, isError?: boolean}>,
  *   maxToolRounds?: number,
  *   onToolStart?: (info: {id: string, name: string, arguments: string, category: string, summary: string}) => void,
  *   onToolEnd?: (info: {id: string, name: string, arguments: string, category: string, summary: string, ms: number}, result: {text?: string, isError?: boolean}) => void,
+ *   onContext?: (info: {context: {total: number, system: number, tools: number, conversation: number}, usage: any, iteration: number}) => void,
  *   onReasoning?: (text: string) => void,
  * }} options
  */
@@ -279,7 +560,8 @@ export async function callProvider(provider, options) {
     }
   }
 
-  const timeoutMs = options.timeoutMs || LIMITS.timeoutMs
+  // Non-stream: first response == response headers (see resolveTimeoutPolicy).
+  const timeoutPolicy = resolveTimeoutPolicy(options, { nonStream: true })
   const doFetch = options.fetchImpl || globalThis.fetch
   const externalSignal = options.signal && typeof options.signal === 'object' ? options.signal : null
   const toolDefinitions = Array.isArray(options.tools) ? options.tools : []
@@ -288,12 +570,11 @@ export async function callProvider(provider, options) {
     ? Number(options.maxToolRounds)
     : 6
   const maxToolRounds = toolDefinitions.length && toolExecutor
-    ? Math.max(0, Math.min(16, Math.trunc(configuredRounds)))
+    ? Math.max(0, Math.min(24, Math.trunc(configuredRounds)))
     : 0
-  // Safety cap for one assistant turn (not a model-account quota).
-  const maxCallsPerTurn = 16
   const onToolStart = typeof options.onToolStart === 'function' ? options.onToolStart : () => {}
   const onToolEnd = typeof options.onToolEnd === 'function' ? options.onToolEnd : () => {}
+  const onContext = typeof options.onContext === 'function' ? options.onContext : () => {}
   const onReasoning = typeof options.onReasoning === 'function' ? options.onReasoning : () => {}
   const messages = Array.isArray(options.messages) ? options.messages.slice() : []
   const initialMessages = messages.map((message) => ({ ...message }))
@@ -330,32 +611,9 @@ export async function callProvider(provider, options) {
     fatal: meta.apiError !== false,
     aborted: meta.aborted === true,
     httpStatus: Number(meta.httpStatus) || 0,
+    ...(meta.timeoutKind ? { timeoutKind: meta.timeoutKind } : {}),
     ms: Date.now() - startedAt,
   })
-
-  /** Execute one tool call (or refuse it past the per-turn safety cap). */
-  const runTool = async (call, index) => {
-    const info = toolCallInfo(call)
-    onToolStart(info)
-    const toolStartedAt = Date.now()
-    let result
-    if (index >= maxCallsPerTurn) {
-      result = {
-        isError: true,
-        text: `本轮单次回复的工具调用已达到安全上限（每次回复最多 ${maxCallsPerTurn} 次），本次未执行；这是本次回复的调用数量安全上限，不是模型账户额度。`,
-      }
-    } else {
-      try {
-        result = await toolExecutor({ id: call.id, name: call.name, arguments: call.arguments })
-      } catch (error) {
-        result = { isError: true, text: `工具执行失败：${String((error && error.message) || error)}` }
-      }
-      if (!result || typeof result !== 'object') result = { isError: false, text: String(result ?? '') }
-      toolCallsUsed += 1
-    }
-    onToolEnd({ ...info, ms: Date.now() - toolStartedAt }, result)
-    return result
-  }
 
   let iteration = 0
   for (;;) {
@@ -366,7 +624,11 @@ export async function callProvider(provider, options) {
     const finalizing = maxToolRounds > 0 && !toolFallback && iteration >= maxToolRounds && toolLog.length > 0
     const requestMessages = finalizing ? buildToolFinalizeMessages(initialMessages, toolLog) : messages
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    let timeoutKind = ''
+    const watchdog = createTimeoutWatchdog(timeoutPolicy, (kind) => {
+      timeoutKind = kind
+      controller.abort()
+    })
     const onExternalAbort = () => controller.abort()
     if (externalSignal) {
       if (externalSignal.aborted) controller.abort()
@@ -381,7 +643,7 @@ export async function callProvider(provider, options) {
         messages: requestMessages.map((message) => ({ ...message })),
         tools: useTools ? toolDefinitions : [],
       }
-      const response = await doFetch(provider.endpoint, {
+      const response = await raceAbort(doFetch(provider.endpoint, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -394,32 +656,38 @@ export async function callProvider(provider, options) {
           ...(useTools ? { tools: toolDefinitions, tool_choice: 'auto' } : {}),
         }),
         signal: controller.signal,
-      })
+      }), controller.signal)
       status = response.status
-      raw = await response.text()
+      // The first body chunk counts as the first effective response; later
+      // chunks reset the idle timer (see readResponseText).
+      raw = await readResponseText(response, { signal: controller.signal, watchdog })
       try {
         parsed = raw ? JSON.parse(raw) : null
       } catch {
         parsed = null
       }
     } catch (error) {
-      clearTimeout(timer)
+      watchdog.dispose()
       if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort)
       if (externalSignal && externalSignal.aborted) {
         return fail(abortedResultText(), { apiError: false, errorKind: 'aborted', aborted: true })
       }
+      if (timeoutKind) {
+        return fail(timeoutErrorMessage(timeoutKind, timeoutPolicy), { errorKind: 'timeout', timeoutKind })
+      }
       const aborted = error && (error.name === 'AbortError' || error.code === 'ABORT_ERR')
       return fail(
         aborted
-          ? `请求超时（${Math.round(timeoutMs / 1000)} 秒）`
+          ? timeoutErrorMessage('aborted', timeoutPolicy)
           : networkErrorText(error),
-        { errorKind: aborted ? 'timeout' : 'network' },
+        { errorKind: aborted ? 'timeout' : 'network', ...(aborted ? { timeoutKind: 'aborted' } : {}) },
       )
     } finally {
-      clearTimeout(timer)
+      watchdog.dispose()
       if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort)
     }
 
+    if (externalSignal?.aborted) return fail(abortedResultText(), { apiError: false, errorKind: 'aborted', aborted: true })
     if (status < 200 || status >= 300) {
       const detail =
         (parsed && parsed.error && (parsed.error.message || parsed.error.type)) ||
@@ -441,7 +709,18 @@ export async function callProvider(provider, options) {
 
     lastUsage = normalizeUsage(parsed.usage)
     mergedUsage = mergeUsage(mergedUsage, lastUsage)
+    // Report the prompt size of this request as soon as it finishes. The
+    // aggregated task usage is unsuitable for context occupancy: it sums every
+    // tool hop, while context is the prompt of the most recent request.
+    onContext({
+      context: buildRequestContext(requestMessages, useTools ? toolDefinitions : [], lastUsage),
+      usage: lastUsage,
+      iteration,
+    })
 
+    if (['length', 'content_filter'].includes(choice.finish_reason)) {
+      return fail('上游提前截断了回复，未执行本次工具调用。', { errorKind: 'truncated' })
+    }
     const hopReasoning = reasoningTextOf(message)
     if (hopReasoning) {
       if (looksLikeRawToolMarkup(hopReasoning)) {
@@ -484,17 +763,9 @@ export async function callProvider(provider, options) {
           function: { name: call.name, arguments: call.arguments },
         })),
       })
-      for (const [index, call] of normalizedCalls.entries()) {
-        const result = await runTool(call, index)
-        const toolText = String((result && result.text) || (result && result.isError ? '工具调用失败' : '（工具没有返回文本）'))
-        toolLog.push({ name: call.name, isError: Boolean(result && result.isError), text: toolText })
-        messages.push({
-          role: 'tool',
-          tool_call_id: call.id,
-          name: call.name,
-          content: toolText.slice(0, 16_000),
-        })
-      }
+      toolCallsUsed += await appendToolResults(normalizedCalls, {
+        toolExecutor, signal: externalSignal, onToolStart, onToolEnd, messages, toolLog,
+      })
       iteration += 1
       continue
     }
@@ -544,6 +815,7 @@ export function seatMessages(request, roster, self, peerNotes = []) {
   )
   if (Array.isArray(request.rounds)) {
     return roundMessages({
+      card,
       rounds: request.rounds,
       question: request.question,
       images: request.images,
@@ -558,7 +830,7 @@ export function seatMessages(request, roster, self, peerNotes = []) {
   }
   const sanitized = sanitizeMessages(request.messages)
   if (!sanitized.ok) return null
-  const messages = messagesForSeat(sanitized.messages, roster, self, { answerStyle: request.answerStyle, skills, memories: request.memories })
+  const messages = messagesForSeat(sanitized.messages, roster, self, { answerStyle: request.answerStyle, card, skills, memories: request.memories })
   if (peerNotes.length) {
     messages.push({
       role: 'user',
@@ -589,7 +861,7 @@ export function validateRequest(request) {
  * what the earlier ones said in this same round — slower, but they truly hear
  * each other.
  *
- * @param {{ rounds?: any[], question?: string, messages?: unknown, targets?: string[], roster: import('./roster.js').Provider[], mode?: 'parallel'|'sequential', timeoutMs?: number, fetchImpl?: typeof fetch }} request
+ * @param {{ rounds?: any[], question?: string, messages?: unknown, targets?: string[], roster: import('./roster.js').Provider[], mode?: 'parallel'|'sequential', timeoutMs?: number | object, firstResponseMs?: number, idleMs?: number, totalMs?: number, timeoutPolicy?: object, timeouts?: object, fetchImpl?: typeof fetch }} request
  * @returns {Promise<{ ok: boolean, error?: string, mode?: string, results: any[] }>}
  */
 export async function ask(request) {
@@ -598,6 +870,7 @@ export async function ask(request) {
 
   const roster = Array.isArray(request.roster) ? request.roster : []
   const seats = selectProviders(roster, request.targets)
+  const signal = request.signal || request.externalSignal
   if (!seats.length) return { ok: false, error: '没有选中任何 API', results: [] }
 
   const mode = request.mode === 'sequential' ? 'sequential' : 'parallel'
@@ -615,27 +888,30 @@ export async function ask(request) {
     /** @type {any[]} */
     const results = []
     for (const provider of seats) {
+      if (signal?.aborted) break
       const result = await callProvider(provider, {
-        messages: seatMessages(request, roster, provider, peerNotes.slice()),
-        timeoutMs: request.timeoutMs,
+        messages: seatMessages(request, seats, provider, peerNotes.slice()),
+        signal,
+        ...timeoutOptionsOf(request),
         fetchImpl: request.fetchImpl,
         ...(harnessOptions || {}),
       })
       results.push(result)
       if (result.ok && result.text) peerNotes.push(`[${provider.label}] ${result.text}`)
     }
-    return { ok: true, mode, results }
+    return signal?.aborted ? { ok: false, mode, results, stopped: true, error: abortedResultText() } : { ok: true, mode, results }
   }
 
   const results = await Promise.all(
     seats.map((provider) =>
       callProvider(provider, {
-        messages: seatMessages(request, roster, provider),
-        timeoutMs: request.timeoutMs,
+        messages: seatMessages(request, seats, provider),
+        signal,
+        ...timeoutOptionsOf(request),
         fetchImpl: request.fetchImpl,
         ...(harnessOptions || {}),
       }),
     ),
   )
-  return { ok: true, mode, results }
+  return signal?.aborted ? { ok: false, mode, results, stopped: true, error: abortedResultText() } : { ok: true, mode, results }
 }

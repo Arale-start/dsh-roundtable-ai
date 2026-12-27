@@ -142,7 +142,7 @@ export function buildTitleMessages(input = {}) {
 
 /**
  * Pick the seat that writes the title: the requested one when it exists,
- * otherwise the first seat. No key fallback — the caller decides that in a
+ * use the first seat only when no target was specified. No key fallback — the caller decides that in a
  * later check so the error can name the seat the user picked.
  *
  * @param {unknown} roster
@@ -155,7 +155,7 @@ export function pickTitleProvider(roster, targetId) {
   const wanted = typeof targetId === 'string' ? targetId.trim() : ''
   if (wanted) {
     const found = seats.find((seat) => seat.id === wanted)
-    if (found) return found
+    return found || null
   }
   return seats[0]
 }
@@ -196,6 +196,9 @@ export async function generateTitle(options = {}) {
   }
 
   const provider = pickTitleProvider(options.roster, options.targetId)
+  if (!provider && options.targetId && options.roster?.length) {
+    return { ok: false, status: 400, error: '指定的标题座位已不存在，请重新选择' }
+  }
   if (!provider) {
     return { ok: false, status: 503, error: '没有可用的座位，请先添加一个 API' }
   }

@@ -11,13 +11,14 @@
 //   POST /api/ask                 {rounds?, question?, images?, targets?, mode?}
 //   POST /api/ask/stream          同 /api/ask，但用 SSE 边生成边推
 //   POST /api/runs/abort          {runId} → 用户停止进行中的一次流式生成
+//   POST /api/runs/steer          {runId, text} → 给进行中的运行补充指示（下一步模型请求生效）
 //   GET  /api/runs/status?runId=  → 检查一次运行是否仍在进行，并返回检查点
 //   POST /api/title               {targetId?, question, answer?} → 模型生成的会话标题
 
 import { createServer } from 'node:http'
 import { readFile, stat } from 'node:fs/promises'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { canonicalEndpoint } from './endpoints.js'
 import { extname, join, normalize, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -29,9 +30,9 @@ import { fetchModels } from './models.js'
 import { clipText, extractText } from './extract.js'
 import { createConfigStore } from './config.js'
 import { PRESET_SKILLS, SKILL_LIMITS, pickSkills } from './skills.js'
-import { runHarnessAgent } from './harness.js'
 import { prepareHarness } from './harness-bridge.js'
 import { generateTitle } from './title.js'
+import { STEERING_LIMITS, guidancePromptBlock, steeringQueue as defaultSteeringQueue } from './steering.js'
 
 const MAX_BODY_BYTES = 40 * 1024 * 1024
 const MAX_UPLOAD_BYTES = 20 * 1024 * 1024
@@ -70,12 +71,12 @@ function readBody(req) {
       total += chunk.length
       if (total > MAX_BODY_BYTES) {
         rejectBody(new Error('请求体过大'))
-        req.destroy()
+        chunks.length = 0
         return
       }
       chunks.push(chunk)
     })
-    req.on('end', () => resolveBody(Buffer.concat(chunks).toString('utf8')))
+    req.on('end', () => total <= MAX_BODY_BYTES && resolveBody(Buffer.concat(chunks).toString('utf8')))
     req.on('error', rejectBody)
   })
 }
@@ -90,10 +91,18 @@ async function readJson(req) {
 
 /**
  * @param {{
+ *   internalToken?: string,
  *   dataDir?: string,
  *   publicDir?: string,
  *   fetchImpl?: typeof fetch,
- *   timeoutMs?: number,
+ *   timeoutMs?: number | { firstResponseMs?: number, idleMs?: number, totalMs?: number },
+ *   timeoutPolicy?: { firstResponseMs?: number, idleMs?: number, totalMs?: number },
+ *   steering?: {
+ *     steer: (runId: string, text: string) => object,
+ *     take: (runId: string) => string[],
+ *     peek: (runId: string) => string[],
+ *     clear: (runId: string) => number,
+ *   },
  * }} [options]
  */
 export function createApp(options = {}) {
@@ -101,14 +110,25 @@ export function createApp(options = {}) {
   const dataDir = resolve(options.dataDir || join(process.cwd(), 'data'))
   const store = createConfigStore(join(dataDir, 'config.json'))
   const fetchImpl = options.fetchImpl || globalThis.fetch
-  const timeoutMs = options.timeoutMs
+  // 0.2.24: a policy object (or a legacy numeric cap) flows unchanged into
+  // every project/debate/chat stream request. Omitted → dynamic defaults
+  // (first response 30s, idle 45s, total 300s; non-stream first 120s).
+  const timeoutMs = options.timeoutPolicy ?? options.timeoutMs
   // Test seams: production always uses the bundled project/debate engines.
   const runProjectStreamImpl = typeof options.runProjectStream === 'function' ? options.runProjectStream : runProjectStream
   const runDebateStreamImpl = typeof options.runDebateStream === 'function' ? options.runDebateStream : runDebateStream
+  // Mid-run guidance is keyed by runId. Production uses the shared singleton so
+  // project.js may call the module-level takeGuidance(runId) helpers directly;
+  // tests may inject an isolated queue through options.steering.
+  const steering = options.steering && typeof options.steering === 'object'
+    && ['steer', 'take', 'peek', 'clear'].every((name) => typeof options.steering[name] === 'function')
+    ? options.steering
+    : defaultSteeringQueue
   const runsDir = join(dataDir, 'runs')
   // Project/debate streams that are currently generating, keyed by runId. The
   // controller is aborted by POST /api/runs/abort or when the client goes away.
   const activeRuns = new Map()
+  const liveSnapshots = new Map()
 
   function newRunId() {
     return `run_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
@@ -121,7 +141,8 @@ export function createApp(options = {}) {
   function readRun(runId) {
     if (typeof runId !== 'string' || !/^run_[a-z0-9]+$/.test(runId)) return null
     try {
-      return JSON.parse(readFileSync(runPath(runId), 'utf8'))
+      const doc = JSON.parse(readFileSync(runPath(runId), 'utf8'))
+      return doc?.runId === runId ? doc : null
     } catch {
       return null
     }
@@ -130,14 +151,42 @@ export function createApp(options = {}) {
   function writeRun(doc) {
     try {
       mkdirSync(runsDir, { recursive: true })
-      writeFileSync(runPath(doc.runId), JSON.stringify(doc), 'utf8')
+      const path = runPath(doc.runId)
+      const temp = path + '.tmp'
+      writeFileSync(temp, JSON.stringify(doc), { encoding: 'utf8', mode: 0o600 })
+      renameSync(temp, path)
     } catch {
       /* 检查点写失败不阻塞主流程 */
     }
   }
 
+  /**
+   * Steering callbacks attached to one run's engine request. Every callback is
+   * scoped to this runId only: takeGuidance() drains the queue for this run,
+   * peekGuidance() looks without consuming, takeGuidanceBlock() drains and
+   * formats a prompt block. `steering` is the same trio under one namespace.
+   */
+  function steeringForRun(id) {
+    const take = () => steering.take(id)
+    const peek = () => steering.peek(id)
+    const takeBlock = () => guidancePromptBlock(take())
+    return {
+      runId: id,
+      takeGuidance: take,
+      peekGuidance: peek,
+      takeGuidanceBlock: takeBlock,
+      steering: { runId: id, take, peek, takeBlock },
+    }
+  }
+
   function statusPayload() {
-    return { ...describe(store.read()), configPath: store.file, capabilities: ['harness-tools'] }
+    return {
+      ...describe(store.read()),
+      configPath: store.file,
+      capabilities: ['harness-tools', 'steering'],
+      // Lets the panel know the run-steering bounds without duplicating them.
+      steering: { maxChars: STEERING_LIMITS.maxChars, maxPending: STEERING_LIMITS.maxPending },
+    }
   }
 
   /** Serve a file from publicDir, guarding against ../ escape. */
@@ -209,30 +258,6 @@ export function createApp(options = {}) {
       return sendJson(res, 200, { ...statusPayload(), removed: body.id })
     }
 
-    if (pathname === '/api/harness/run') {
-      if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' })
-      const body = await readJson(req)
-      const roster = store.read()
-      const provider = roster.find((item) => item.id === body.targetId) || roster.find((item) => item.key) || roster[0]
-      if (!provider) return sendJson(res, 400, { ok: false, error: '没有可用的座位' })
-      const model = (typeof body.model === 'string' && body.model.trim()) || provider.model
-      if (!/^deepseek/i.test(model)) {
-        return sendJson(res, 400, { ok: false, error: '本步骤只支持 DeepSeek 系模型（多模型映射留到第二步）' })
-      }
-      if (!provider.key) return sendJson(res, 400, { ok: false, error: `座位「${provider.label}」还没有 API Key` })
-      const task = typeof body.task === 'string' ? body.task.trim() : ''
-      if (!task) return sendJson(res, 400, { ok: false, error: '缺少 task' })
-      const cwd = mkdtempSync(join(tmpdir(), 'ai-roundtable-workspace-'))
-      const result = await runHarnessAgent({
-        task,
-        cwd,
-        model,
-        apiKey: provider.key,
-        permissionMode: body.permissionMode === 'danger-full-access' ? 'danger-full-access' : 'workspace-write',
-      })
-      return sendJson(res, 200, result)
-    }
-
     if (pathname === '/api/models') {
       if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' })
       const body = await readJson(req)
@@ -252,11 +277,19 @@ export function createApp(options = {}) {
       // A key typed into the field wins over the saved one, so a seat can be
       // checked before it is saved.
       const typedKey = typeof body.key === 'string' ? body.key.trim() : ''
-      const key = typedKey || (provider ? provider.key : '')
+      const matches = provider && canonicalEndpoint(provider.endpoint) === canonicalEndpoint(endpoint)
+      if (provider?.key && !matches && !typedKey) {
+        return sendJson(res, 400, { ok: false, error: '接口已改变，请重新填写 API Key' })
+      }
+      const key = typedKey || (matches ? provider.key : '')
       const result = await fetchModels({ endpoint, key, timeoutMs: 20_000, fetchImpl })
-      if (result.ok && provider && Object.keys(result.capacities || {}).length) {
-        const merged = mergeModelCapacities(store.read(), provider.id, result.capacities)
-        if (merged.ok) store.write(merged.roster)
+      if (result.ok && matches && key === provider.key && Object.keys(result.capacities || {}).length) {
+        const current = store.read()
+        const unchanged = current.some(item => item.id === provider.id && item.endpoint === provider.endpoint && item.key === key)
+        if (unchanged) {
+          const merged = mergeModelCapacities(current, provider.id, result.capacities)
+          if (merged.ok) store.write(merged.roster)
+        }
       }
       return sendJson(res, result.ok ? 200 : 502, result)
     }
@@ -307,6 +340,8 @@ export function createApp(options = {}) {
       if (!runId) return sendJson(res, 400, { ok: false, error: '缺少 runId' })
       const controller = activeRuns.get(runId)
       if (!controller) return sendJson(res, 404, { ok: false, error: '找不到正在运行的任务（可能已结束）', runId })
+      // A stop discards any guidance that has not been drained yet.
+      steering.clear(runId)
       if (!controller.signal.aborted) {
         try {
           controller.abort()
@@ -315,6 +350,42 @@ export function createApp(options = {}) {
         }
       }
       return sendJson(res, 200, { ok: true, stopped: true, runId })
+    }
+
+    if (pathname === '/api/runs/steer') {
+      if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' })
+      let body
+      try {
+        body = await readJson(req)
+      } catch (error) {
+        const message = String((error && error.message) || error)
+        const statusCode = message === '请求体过大'
+          ? 413
+          : error instanceof SyntaxError || message === '请求体必须是对象' ? 400 : 500
+        return sendJson(res, statusCode, {
+          ok: false,
+          error: error instanceof SyntaxError ? '请求体不是合法的 JSON' : message,
+        })
+      }
+      const runId = typeof body.runId === 'string' ? body.runId.trim() : ''
+      if (!runId) return sendJson(res, 400, { ok: false, error: '缺少 runId', code: 'missing_run' })
+      // Only an active run accepts guidance. A run that has not started or has
+      // already ended is a 404, never a silently stored message.
+      const controller = activeRuns.get(runId)
+      if (!controller || controller.signal.aborted) {
+        return sendJson(res, 404, {
+          ok: false,
+          error: '找不到正在运行的任务（可能已结束）',
+          code: 'inactive',
+          runId,
+        })
+      }
+      const queued = steering.steer(runId, body.text)
+      if (!queued.ok) {
+        const statusCode = queued.code === 'full' ? 429 : 400
+        return sendJson(res, statusCode, { ok: false, error: queued.error, code: queued.code, runId })
+      }
+      return sendJson(res, 200, { ok: true, runId, accepted: true, pending: queued.pending })
     }
 
     if (pathname === '/api/runs/status') {
@@ -328,7 +399,7 @@ export function createApp(options = {}) {
         ok: true,
         runId,
         active: activeRuns.has(runId),
-        checkpoint: readRun(runId),
+        checkpoint: liveSnapshots.get(runId) || readRun(runId),
       })
     }
 
@@ -355,6 +426,20 @@ export function createApp(options = {}) {
       let finished = false
       let runStopped = false
       let latestRun = null
+      let failure = ''
+      const debateEvents = []
+      // Status polls always see the latest snapshot. Fold bursts of progress
+      // into one atomic write. Gate and terminal records are persisted immediately.
+      let saveTimer = null
+      const progress = doc => {
+        liveSnapshots.set(runId, doc)
+        if (saveTimer !== null) return
+        saveTimer = setTimeout(() => {
+          saveTimer = null
+          const current = liveSnapshots.get(runId)
+          if (current) writeRun(current)
+        }, 80)
+      }
 
       const onClientGone = () => {
         closed = true
@@ -374,7 +459,17 @@ export function createApp(options = {}) {
       res.once('close', onResClose)
 
       const emit = (event) => {
-        if (event && event.stopped === true) runStopped = true
+        if (event?.stopped === true) runStopped = true
+        if (event?.type === 'failed') failure = event.error || '运行失败'
+        if (event?.type === 'host-done' && event.result?.ok === false) failure = event.result.error || '主持人汇总失败'
+        // Persist completed speeches only. Never write every token to disk.
+        if (latestRun?.architecture === 'debate' &&
+            ['round-start', 'seat-context', 'seat-done', 'host-start', 'host-context', 'host-done', 'all-done'].includes(event.type)) {
+          debateEvents.push(event.type === 'all-done'
+            ? { type: event.type, stopped: event.stopped === true }
+            : event)
+          if (event.type !== 'all-done') progress({ ...latestRun, updatedAt: Date.now() })
+        }
         if (closed) return
         try {
           res.write(`data: ${JSON.stringify(event)}\n\n`)
@@ -391,24 +486,16 @@ export function createApp(options = {}) {
       }
 
       const registerRun = (id) => {
-        // A resumed runId normally has no live entry (the awaiting-user stream
-        // already ended). If a double submit races, stop the older stream rather
-        // than orphaning its controller outside activeRuns.
-        const previous = activeRuns.get(id)
-        if (previous && previous !== runController && !previous.signal.aborted) {
-          try {
-            previous.abort()
-          } catch {
-            /* already aborted */
-          }
-        }
         runId = id
+        // A fresh attempt with this run id (e.g. a resume) never drains stale
+        // guidance left in memory by an earlier attempt.
+        steering.clear(id)
         activeRuns.set(id, runController)
         registered = true
       }
 
       try {
-        const harness = prepareHarness(body.harnessBridge, fetchImpl)
+        const harness = prepareHarness(body.harnessBridge, fetchImpl, requestSignal, options.executeHarnessCalls)
         const projectRequest = {
           rounds: body.rounds,
           question: body.question,
@@ -432,6 +519,12 @@ export function createApp(options = {}) {
           let resumeDoc = null
           if (body.resumeRunId) {
             resumeDoc = readRun(body.resumeRunId)
+            if (resumeDoc && (activeRuns.has(body.resumeRunId) || resumeDoc.architecture !== 'project'
+              || resumeDoc.status !== 'awaiting-user' || (body.gateId && body.gateId !== resumeDoc.gate?.id))) {
+              emit({ type: 'failed', error: '本次确认已处理或已失效，请刷新任务状态' })
+              res.end()
+              return
+            }
             if (!resumeDoc) {
               emit({ type: 'failed', error: '找不到这次运行的检查点（可能已被清理）' })
               emit({
@@ -456,13 +549,18 @@ export function createApp(options = {}) {
               leadId: body.leadId || (resumeDoc && resumeDoc.leadId) || '',
               tasks: resumeDoc ? resumeDoc.tasks || [] : [],
               results: resumeDoc ? resumeDoc.results || {} : {},
-              phase: resumeDoc ? resumeDoc.phase || 'planning' : 'planning',
+              // A resume is only accepted for an awaiting-user run after the
+              // user answered the gate, so the persisted gate is already
+              // consumed. Never resurrect it if this new attempt is interrupted.
+              phase: 'planning',
               final: resumeDoc ? resumeDoc.final || null : null,
               planUsage: resumeDoc ? resumeDoc.planUsage || null : null,
+              planContext: resumeDoc ? resumeDoc.planContext || null : null,
+              verifyContext: resumeDoc ? resumeDoc.verifyContext || null : null,
               verifyUsage: resumeDoc ? resumeDoc.verifyUsage || [] : [],
               verifyRounds: resumeDoc ? resumeDoc.verifyRounds || 0 : 0,
               reworks: resumeDoc ? resumeDoc.reworks || 0 : 0,
-              gate: resumeDoc ? resumeDoc.gate || null : null,
+              gate: null,
               workspace: (typeof projectRequest.workspace === 'string' && projectRequest.workspace)
                 || (resumeDoc && typeof resumeDoc.workspace === 'string' ? resumeDoc.workspace : ''),
             }
@@ -475,26 +573,37 @@ export function createApp(options = {}) {
             try {
               const outcome = await runProjectStreamImpl({
                 ...projectRequest,
+                ...steeringForRun(currentRunId),
                 question: baseRun.question,
+                leadId: baseRun.leadId,
+                workspace: baseRun.workspace,
                 resume: resumeDoc,
                 signal: requestSignal,
                 onCheckpoint: (snapshot) => {
+                  if (activeRuns.get(currentRunId) !== runController) return
                   latestRun = {
                     ...latestRun,
                     ...snapshot,
                     status: snapshot.phase === 'awaiting-user' ? 'awaiting-user' : 'running',
                     updatedAt: Date.now(),
                   }
-                  writeRun(latestRun)
+                  if (snapshot.phase === 'awaiting-user') {
+                    clearTimeout(saveTimer)
+                    saveTimer = null
+                    liveSnapshots.set(runId, latestRun)
+                    writeRun(latestRun)
+                  } else if (snapshot.phase !== 'done') progress(latestRun)
                 },
               })
               const awaiting = Boolean(outcome && outcome.awaitingUser)
-              const stopped = !awaiting && (runStopped || requestSignal.aborted)
+              const stopped = runStopped || requestSignal.aborted
+              if (!stopped && latestRun.final?.ok === false) failure ||= latestRun.final.error || '项目执行失败'
               latestRun = {
                 ...latestRun,
-                status: stopped ? 'stopped' : awaiting ? 'awaiting-user' : 'done',
+                status: stopped ? 'stopped' : failure ? 'failed' : awaiting ? 'awaiting-user' : 'done',
+                ...(!stopped && failure ? { error: failure } : {}),
                 phase: stopped ? 'done' : awaiting ? 'awaiting-user' : 'done',
-                gate: awaiting ? latestRun.gate : null,
+                gate: !stopped && awaiting ? latestRun.gate : null,
                 ...(stopped ? { stopped: true } : {}),
                 updatedAt: Date.now(),
               }
@@ -522,13 +631,15 @@ export function createApp(options = {}) {
             }
           }
         } else {
-          // peer/debate has no checkpoint runId of its own: mint one and tell the
-          // client up front so the stop button can abort this stream.
           const currentRunId = newRunId()
           registerRun(currentRunId)
+          latestRun = { runId, architecture: 'debate', createdAt: Date.now(), updatedAt: Date.now(),
+            events: debateEvents, status: 'running' }
+          writeRun(latestRun)
           emit({ type: 'run-start', runId: currentRunId })
           try {
             await runDebateStreamImpl({
+              ...steeringForRun(currentRunId),
               rounds: body.rounds,
               question: body.question,
               images: body.images,
@@ -553,11 +664,22 @@ export function createApp(options = {}) {
             if (!runStopped && !requestSignal.aborted) {
               emit({ type: 'failed', error: String((error && error.message) || error) })
             }
+          } finally {
+            const stopped = runStopped || requestSignal.aborted
+            writeRun({ ...latestRun, updatedAt: Date.now(), stopped, error: failure,
+              status: stopped ? 'stopped' : failure ? 'failed' : 'done' })
           }
         }
       } finally {
         finished = true
-        if (registered && activeRuns.get(runId) === runController) activeRuns.delete(runId)
+        clearTimeout(saveTimer)
+        if (registered && activeRuns.get(runId) === runController) {
+          liveSnapshots.delete(runId)
+          activeRuns.delete(runId)
+          // Normal end, failure, awaiting-user, abort and client disconnect all
+          // converge here: pending guidance never outlives its run.
+          steering.clear(runId)
+        }
         req.removeListener('aborted', onClientGone)
         res.removeListener('close', onResClose)
       }
@@ -569,7 +691,7 @@ export function createApp(options = {}) {
       if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' })
       const body = await readJson(req)
       const roster = store.read()
-      const provider = roster.find((item) => item.id === body.targetId) || roster[0]
+      const provider = body.targetId ? roster.find(item => item.id === body.targetId) : roster[0]
       if (!provider) return sendJson(res, 400, { ok: false, error: '没有可用的座位' })
       const existing = Array.isArray(body.existing) ? body.existing.map((item) => String(item).slice(0, 200)).filter(Boolean).slice(0, 20) : []
       const text = typeof body.text === 'string' ? body.text.slice(0, 8_000) : ''
@@ -596,7 +718,7 @@ export function createApp(options = {}) {
       if (!result.ok) return sendJson(res, 400, { ok: false, error: result.error || '提炼失败' })
       const lines = String(result.text || '')
         .split(/\r?\n/)
-        .map((line) => line.trim().replace(/^[-*\d.、\s]+/, ''))
+        .map((line) => line.trim().replace(/^(?:[-*]\s+|\d{1,2}[、)]\s*|\d{1,2}\.\s+)/, ''))
         .filter((line) => line && !/^(无|none)$/i.test(line))
         .slice(0, 5)
         .map((line) => line.slice(0, 200))
@@ -607,7 +729,7 @@ export function createApp(options = {}) {
       if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' })
       const body = await readJson(req)
       const roster = store.read()
-      const provider = roster.find((item) => item.id === body.targetId) || roster[0]
+      const provider = body.targetId ? roster.find(item => item.id === body.targetId) : roster[0]
       if (!provider) return sendJson(res, 400, { ok: false, error: '没有可用的座位' })
       const previous = typeof body.summary === 'string' ? body.summary.slice(0, 8_000) : ''
       const text = typeof body.text === 'string' ? body.text.slice(0, 12_000) : ''
@@ -663,8 +785,11 @@ export function createApp(options = {}) {
     if (pathname === '/api/ask') {
       if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' })
       const body = await readJson(req)
-      const harness = prepareHarness(body.harnessBridge, fetchImpl)
+      const controller = new AbortController()
+      res.once('close', () => { if (!res.writableEnded) controller.abort() })
+      const harness = prepareHarness(body.harnessBridge, fetchImpl, controller.signal, options.executeHarnessCalls)
       const result = await ask({
+        signal: controller.signal,
         rounds: body.rounds,
         question: body.question,
         images: body.images,
@@ -688,25 +813,26 @@ export function createApp(options = {}) {
   }
 
   const server = createServer((req, res) => {
-    const url = new URL(req.url || '/', 'http://localhost')
-    const pathname = url.pathname
-    // Native panel (DSH page origin) talks to this loopback server directly.
-    // Allow only local HTTP origins; never reflect arbitrary web origins.
-    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : ''
-    if (/^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(origin)) {
-      res.setHeader('Access-Control-Allow-Origin', origin)
-      res.setHeader('Vary', 'Origin')
-      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS')
-      res.setHeader('Access-Control-Allow-Headers', 'content-type')
-      if (req.method === 'OPTIONS') {
-        res.writeHead(204)
-        res.end()
-        return
-      }
+    if (options.internalToken && req.headers['x-roundtable-internal'] !== options.internalToken) {
+      return sendJson(res, 403, { ok: false, error: '请通过 Harness 访问圆桌' })
+    }
+    if (req.headers.origin && !options.internalToken && req.headers.origin !== 'http://' + req.headers.host) {
+      return sendJson(res, 403, { ok: false, error: '请求来源不匹配' })
+    }
+    let pathname
+    try {
+      pathname = new URL(req.url || '/', 'http://localhost').pathname
+    } catch {
+      return sendJson(res, 400, { ok: false, error: '地址无效' })
     }
     const work = pathname.startsWith('/api/') ? route(req, res, pathname) : serveStatic(req, res, pathname)
     work.catch((error) => {
-      const statusCode = error && error.message === '请求体过大' ? 413 : error instanceof SyntaxError ? 400 : 500
+      if (res.destroyed || res.writableEnded) return
+      if (res.headersSent) {
+        res.end('data: ' + JSON.stringify({ type: 'failed', error: '运行异常，请查看任务状态' }) + '\n\n')
+        return
+      }
+      const statusCode = error && error.message === '请求体过大' ? 413 : error instanceof SyntaxError || error instanceof URIError || error?.message === '请求体必须是对象' ? 400 : 500
       sendJson(res, statusCode, { ok: false, error: String((error && error.message) || error) })
     })
   })
@@ -728,8 +854,13 @@ export function createApp(options = {}) {
       })
     },
     close() {
+      for (const [id, controller] of activeRuns) {
+        steering.clear(id)
+        controller.abort()
+      }
       return new Promise((resolveClose) => server.close(() => resolveClose()))
     },
+    steering,
   }
 }
 

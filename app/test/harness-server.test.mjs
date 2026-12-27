@@ -260,6 +260,9 @@ describe('server run abort', () => {
       streams.push({ architecture: 'project', request })
       const gate = request.resume && request.resume.gate
       if (gate && !request.clarifyAnswers) {
+        // Mirror project.js: the awaiting-user checkpoint is written before the
+        // project-question event, so the server can persist the gate.
+        request.onCheckpoint?.({ phase: 'awaiting-user', gate })
         request.emit({ type: 'project-question', gate, usage: null, context: null })
         return { awaitingUser: true }
       }

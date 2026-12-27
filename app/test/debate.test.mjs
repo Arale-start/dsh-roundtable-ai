@@ -14,10 +14,11 @@ function seat(id, label) {
   }
 }
 
-const sseFor = (text) => new Response(new ReadableStream({
+const sseFor = (text, usage = null) => new Response(new ReadableStream({
   start(controller) {
     const encoder = new TextEncoder()
     controller.enqueue(encoder.encode(`data: {"choices":[{"delta":{"content":${JSON.stringify(text)}}}]}\n\n`))
+    if (usage) controller.enqueue(encoder.encode(`data: {"choices":[],"usage":${JSON.stringify(usage)}}\n\n`))
     controller.enqueue(encoder.encode('data: [DONE]\n\n'))
     controller.close()
   },
@@ -155,5 +156,35 @@ describe('辩论会架构（3 人以上自动主持人）', () => {
     assert.ok(results.every((event) => event.phase === 'peer' && event.ok === true && event.text === '读到了'))
     assert.ok(events.some((event) => event.type === 'reasoning-delta' && event.phase === 'peer' && event.seatId === 'a' && event.text === '想'))
     assert.equal(events.find((event) => event.type === 'host-done').result.text, '完成')
+  })
+
+  it('emits live per-seat and host context events with each request', async () => {
+    const roster = [seat('a', 'A'), seat('b', 'B'), seat('c', 'C')]
+    const events = []
+    const fetchImpl = async (_url, init) => {
+      const body = JSON.parse(init.body)
+      const isHost = String(body.messages[0].content).includes('主持人')
+      return sseFor(isHost ? '主持汇总' : '辩手观点', {
+        prompt_tokens: isHost ? 300 : 100,
+        completion_tokens: 10,
+        total_tokens: isHost ? 310 : 110,
+      })
+    }
+    await runDebateStream({
+      rounds: [],
+      question: '要不要上这个方案？',
+      targets: ['a', 'b', 'c'],
+      roster,
+      emit: (event) => events.push(event),
+      fetchImpl,
+    })
+    assert.deepEqual(
+      events.filter((event) => event.type === 'seat-context').map((event) => [event.id, event.context.total]),
+      [['b', 100], ['c', 100]],
+    )
+    assert.deepEqual(
+      events.filter((event) => event.type === 'host-context').map((event) => [event.id, event.context.total]),
+      [['a', 300]],
+    )
   })
 })

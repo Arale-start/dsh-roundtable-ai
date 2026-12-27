@@ -322,6 +322,10 @@ describe('streamed tool rounds on the routes', () => {
     assert.ok(seatDone.result.context.system > 0)
     assert.ok(seatDone.result.context.tools > 0)
     assert.ok(seatDone.result.context.conversation > 0)
+    assert.deepEqual(
+      events.filter((event) => event.type === 'seat-context').map((event) => [event.id, event.context.total]),
+      [['a', 30], ['a', 60]],
+    )
 
     assert.equal(providerBodies[0].body.stream, true)
     assert.equal(providerBodies[0].body.tools.length, 1)
@@ -358,6 +362,7 @@ describe('streamed tool rounds on the routes', () => {
     assert.equal(planEvent.tasks[0].title, '拆解')
     assert.equal(planEvent.context.total, 100)
     assert.equal(planEvent.context.tools, 0, 'planning is deliberately tool-less')
+    assert.ok(events.some((event) => event.type === 'plan-context' && event.context.total === 100))
 
     // Tool events cover task (with taskId) and verify phases; planning stays tool-less.
     const calls = events.filter((event) => event.type === 'tool-call')
@@ -385,6 +390,15 @@ describe('streamed tool rounds on the routes', () => {
     assert.equal(taskDone.result.text, 'worker final')
     assert.equal(taskDone.result.context.total, 30)
     assert.equal(taskDone.result.usage.input, 50) // 20 + 30 merged
+    // Live context is reported after each request/tool hop; cumulative task
+    // usage (50) must never be mistaken for a single request's context.
+    assert.deepEqual(
+      events.filter((event) => event.type === 'task-context').map((event) => event.context.total),
+      [20, 30],
+    )
+    assert.ok(events.some((event) => event.type === 'verify-context' && event.context.total === 5))
+    assert.ok(events.some((event) => event.type === 'verify-context' && event.context.total === 12))
+    assert.ok(events.some((event) => event.type === 'synthesis-context' && event.context.total === 70))
 
     // The workspace prompt reaches plan, worker, verify and synthesis requests.
     const userText = (entry) => entry.body.messages.find((message) => message.role === 'user').content

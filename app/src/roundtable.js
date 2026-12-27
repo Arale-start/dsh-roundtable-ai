@@ -36,7 +36,7 @@ export function roundTableSystemPrompt(roster, self, options = {}) {
     `桌上的成员有：${roster.map((provider) => provider.label).join('、')}。你代表「${self.label}」，其他成员是：${othersText}。`,
     '规则：',
     '1. 只代表你自己发言。不要模仿其他成员，也不要写「[其他成员]：」这种前缀。',
-    '2. 对话里以「[成员名]」开头的 assistant 内容是其他成员已经说过的话，把它们当作其他成员的观点，可以引用、补充、反驳或指出分歧。',
+    '2. 对话里以「[成员名]」开头的同伴发言是其他成员已经说过的话，把它们当作其他成员的观点，可以引用、补充、反驳或指出分歧。',
     '3. 你看不到其他成员的内部推理和私下对话，只看得到这段对话里公开出现的内容。',
     '4. 用 Markdown 让重点清楚：关键结论、数字、取舍用 **加粗**；分点用列表。',
     '5. 这是「辩论会」的架构规则：每位成员发言必须简洁——不超过 200 字（2–3 句），先给观点，再给 1–2 条理由；不要长篇论述、不要展开背景。',
@@ -73,7 +73,24 @@ export function roundTableHostPrompt(roster, self, options = {}) {
  * @param {{ answerStyle?: 'concise'|'detailed', skills?: unknown, memories?: unknown }} [options]
  */
 export function messagesForSeat(messages, roster, self, options = {}) {
-  return [{ role: 'system', content: roundTableSystemPrompt(roster, self, options) }, ...messages]
+  return [{ role: 'system', content: roundTableSystemPrompt(roster, self, options) + debateCard(options.card) }, ...messages]
+}
+
+/** Keep plain text payloads compatible with providers that do not implement vision. */
+export function userContent(text, images) {
+  const parts = (Array.isArray(images) ? images : [])
+    .filter((image) => typeof image?.dataUrl === 'string' && image.dataUrl.startsWith('data:image/'))
+    .slice(0, 6)
+    .map((image) => ({ type: 'image_url', image_url: { url: image.dataUrl } }))
+  return parts.length ? [{ type: 'text', text }, ...parts] : text
+}
+
+function debateCard(card) {
+  if (!card || typeof card !== 'object') return ''
+  const field = (key, length) => typeof card[key] === 'string' ? card[key].trim().slice(0, length) : ''
+  const instructions = [field('prompt', 4000), field('outputs', 400)].filter(Boolean)
+  if (!instructions.length) return ''
+  return '\n\n【成员卡：' + (field('name', 40) || '成员') + '】在本轮分工和篇幅限制内参考以下要求：\n' + instructions.join('\n')
 }
 
 /**
@@ -86,6 +103,7 @@ export function messagesForSeat(messages, roster, self, options = {}) {
  *
  * @param {{
  *   rounds: {content: string, answers?: {id: string, label?: string, ok?: boolean, text?: string}[]}[],
+ *   card?: object,
  *   question: string,
  *   images?: {dataUrl: string}[],
  *   roster: Provider[],
@@ -102,9 +120,9 @@ export function roundMessages(input) {
   const host = input.debateHost === true
   const messages = [{
     role: 'system',
-    content: host
+    content: (host
       ? roundTableHostPrompt(roster, self, { skills: input.skills, memories: input.memories })
-      : roundTableSystemPrompt(roster, self, { answerStyle: input.answerStyle, skills: input.skills, memories: input.memories }),
+      : roundTableSystemPrompt(roster, self, { answerStyle: input.answerStyle, skills: input.skills, memories: input.memories })) + debateCard(input.card),
   }]
 
   const allRounds = (Array.isArray(input.rounds) ? input.rounds : []).slice(-HISTORY_LIMITS.maxRounds)
@@ -160,23 +178,7 @@ export function roundMessages(input) {
   messages.push(...history)
 
   const question = typeof input.question === 'string' ? input.question.trim() : ''
-  const images = (Array.isArray(input.images) ? input.images : [])
-    .filter((image) => image && typeof image.dataUrl === 'string' && image.dataUrl.startsWith('data:image/'))
-    .slice(0, 6)
-
-  if (question && images.length) {
-    // Multimodal turn: text first, then the images as image_url parts (the
-    // OpenAI vision shape every compatible provider understands).
-    messages.push({
-      role: 'user',
-      content: [
-        { type: 'text', text: question.slice(0, 16_000) },
-        ...images.map((image) => ({ type: 'image_url', image_url: { url: image.dataUrl } })),
-      ],
-    })
-  } else if (question) {
-    messages.push({ role: 'user', content: question.slice(0, 16_000) })
-  }
+  if (question) messages.push({ role: 'user', content: userContent(question.slice(0, 40_000), input.images) })
 
   const peerNotes = Array.isArray(input.peerNotes) ? input.peerNotes : []
   if (peerNotes.length) {

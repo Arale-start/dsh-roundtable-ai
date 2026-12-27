@@ -9,34 +9,44 @@
 // 事件（SSE）：
 //   project-start   {lead, workers}
 //   plan-delta      {text}                    主管规划/拆解的流式原文
+//   plan-context    {context, usage}          主管规划请求的实时上下文
 //   project-plan    {tasks:[{id,title,workerId,workerLabel,...,format?}], fallback?}
 //   project-question {gate:{id,questions}}  （重大澄清门，流会在这里结束）
 //   project-direct-delta {text}               兜底直答的流式正文
+//   project-direct-context {context}          兜底直答请求的实时上下文
 //   project-direct  {text, ok, error?, usage, context}  最终直答结果
 //   tool-call       {phase, taskId?, toolCallId, name, category, summary, arguments}
 //   tool-result     {phase, taskId?, toolCallId, name, category, summary, arguments, ok, error, text, ms}
 //   reasoning-delta {phase, taskId?, text}   模型的思考/推理流
 //   task-start      {taskId, workerId, workerLabel, workerModel, workerColor, attempt, retry}
 //   task-delta      {taskId, text}
+//   task-context    {taskId, context, iteration}  （本次请求的实时上下文占用）
 //   task-done       {taskId, result}
 //   task-reassign   {taskId, fromWorkerId, fromWorkerLabel, toWorkerId, toWorkerLabel,
 //                    toWorkerModel, toWorkerColor, actor:'supervisor'|'lead', reason, attempt, failedMembers}
 //   member-failed   {workerId, label, model, taskId, error, errorKind, failedMembers}
-//   verify-start    {round, taskId}           每个子任务完成即验收；验收调用串行
+//   verify-start    {round, taskId}           逐项验收，可并行返回
+//   verify-context  {taskId, context, usage}
 //   verify-done     {verdicts:[该任务的一条裁决], usage, taskId, round}
 //   task-rework     {taskId, feedback, round} 验收未通过后立即返工
 //   synthesis-start {leadId}
 //   synthesis-delta {text}
+//   synthesis-context {context}                （最终汇总请求的实时上下文）
 //   synthesis-done  {result}
 //   project-aborted {report, failure, failures, failedMembers, stopped, leadId, leadLabel, leadModel, usage}
 //   all-done        {mode:'project', aborted?, stopped?}
 //   failed          {error}
 
 import { callProvider } from './chat.js'
+import { userContent } from './roundtable.js'
 import { streamProvider } from './stream.js'
 import { selectProviders } from './roster.js'
 import { pickSkills, resolveCardSkills, skillsByIds, skillsPromptBlock } from './skills.js'
 import { memoryPromptBlock } from './memory.js'
+import { workerMemoryBlock, verifierMemoryBlock, synthesisMemoryBlock, extractProjectFiles } from './project-memory.js'
+import { buildPriorAttemptBlock, buildIncrementalVerifyHint } from './rework.js'
+import { preflightPptxDeliverables, formatPptxPreflight } from './pptx-preflight.js'
+import { takeGuidance as takeSteeringGuidance, guidancePromptBlock } from './steering.js'
 import { createToolEventReporter } from './tool-events.js'
 import { looksLikeRawToolMarkup } from '../public/tool-markup.js'
 
@@ -46,19 +56,29 @@ export const PROJECT_LIMITS = Object.freeze({
   maxReworks: 1,
   /** 同一批并行执行的任务数上限；与 maxTasks 对齐，尽量把所有可执行任务同时跑起来。 */
   maxConcurrency: 5,
+  /** 主管只读初验并发上限，限流时降回 1。 */
+  maxReviews: 2,
 })
 
 /** How much of the conversation the supervisor and workers get to see. */
 export const PROJECT_CONTEXT = Object.freeze({
   maxHistoryRounds: 6,
   maxHistoryChars: 24_000,
-  maxQuestionChars: 24_000,
+  maxQuestionChars: 40_000,
+  maxConfirmedChars: 43_020, // question + clarification answers and truncation note
   maxWorkerChars: 3_000,
 })
 
 function clip(value, limit) {
   const text = typeof value === 'string' ? value : ''
   return text.length > limit ? `${text.slice(0, limit)}\n（内容已截断）` : text
+}
+
+/** Keep the larger request context; tool finalize hops can be smaller. */
+function pickContext(current, next) {
+  if (!current) return next || null
+  if (!next) return current
+  return (Number(next.total) || 0) >= (Number(current.total) || 0) ? next : current
 }
 
 /** 任务可选的交付格式（只接受这个集合；模型给了别的值就丢弃，交给默认规则兜底）。 */
@@ -97,6 +117,22 @@ export function formatDeliveryLabel(value) {
 /** 交付格式总规则：计划、验收、worker、汇总共用同一口径。 */
 const FORMAT_PRIORITY_RULE = '用户指定格式优先；图表/数据默认 Excel 或 PPT；除非用户明确要求网页/交互页面，禁止用 HTML 替代 PPT/Excel。'
 
+// 0.2.19: stop the planner from adding unrequested companion deliverables
+// (the recurring "PPT + extra xlsx data sheet" pattern). The deterministic
+// xlsx filter below is the hard backstop; these rules cover other companions.
+const DELIVERABLE_SCOPE_RULE = '交付范围：只交付用户明确要求的文件与格式，不擅自增加未要求的配套 xlsx、数据说明表、数据源、报告、脚本或文档。用户只要求 PPT 时，不得把配套数据表/说明表列为额外交付任务；数据口径写在 PPT 页脚或演讲备注里。上一轮出现过的额外交付物不构成本轮默认。只有用户明确要求，或为了完成主交付且用户已同意，才新增文件。'
+const WORKER_DELIVERABLE_RULE = '交付范围：只产出本任务要求的文件；不要主动生成未要求的配套 xlsx、数据说明表、数据源、脚本或报告。若任务引用了其他任务或工作区的数值/文件，先用工具读取实际产物，不要凭空另造一套数值；上下游必须逐点一致。'
+const SYNTH_DELIVERABLE_RULE = '交付物只列已验收通过、且属于用户明确要求的文件；未验收通过或用户未要求的文件不要做成可点击链接或文件卡片（确需说明未完成时可点名，但不要给路径链接）。用户只要求 PPT 时，不要列出额外 xlsx/说明表。'
+const PPT_LAYOUT_GUIDE = [
+  'PPT 版式硬约束：生成后必须实际检查版式，不能只凭“按常规边距应无重叠”就交付。',
+  '- 不要使用带空占位符的 Title Only / Title and Content 版式后再另叠文本框；优先使用空白版式（默认 python-pptx 模板的 slide_layouts[6]）。若必须用带占位符的版式，必须显式填充 slide.shapes.title，并删除/不使用其余空占位符；绝不能让空白标题占位符与手工标题框同坐标。',
+  '- 标题、注释、图表区各占独立区域：标题框高度至少 0.7in；注释放在标题框下方且不能压到标题框或图表标题；不要将注释框 y 坐标放在标题框内部。',
+  '- 图表标题、图例、坐标轴标签、数据标签要留白：长类别标签旋转或缩小字号；数据标签只标首末/峰谷或错开，避免数字互相覆盖；图例放底部或右侧并预留宽度。',
+  '- 逐页检查页数、16:9 尺寸、标题/注释/图表是否重叠、图表是否为原生可编辑对象；有渲染/预览能力就实际渲染查看，否则用 python-pptx 输出所有 shape 坐标/尺寸/文本核对，重点检查空占位符与标题/注释/图表区交叠。',
+  '- 检查后在最终回复里简要报告实测结果；没有实际预览时不要声称“已预览无重叠”。',
+].join('\n')
+const PPT_VERIFY_GUIDE = 'PPT 验收补充：核对页数/16:9/原生图表；检查是否存在空标题占位符（如 Title Only 版式未填 Title 1）与手工标题叠字、标题框与注释框/图表标题重叠、数据标签/类别标签明显互相覆盖。成员没有实际渲染预览时应要求说明，不能只凭文字描述放行。'
+
 /**
  * Clean the session workspace path before it is put into a prompt. Newlines are
  * collapsed so a path can never smuggle extra instructions into the prompt.
@@ -126,7 +162,7 @@ function pickExternalSignal(request) {
  */
 function workspaceBlock(workspace) {
   if (!workspace) return ''
-  return `【本次会话工作区】${workspace}\n文件型产物请写入该目录并在结果中给出完整文件路径；不要写到该目录之外。`
+  return `【本次会话工作区】${workspace}\n文件仅可写入此目录，交付时给相对路径。`
 }
 
 /** Emit `reasoning-delta` SSE events for one phase. */
@@ -137,14 +173,9 @@ function reasoningEmitter(emit, extra) {
 }
 
 const LEAD_PROTOCOL = [
-  '你是这个项目组的主管（supervisor）。你的职责：',
-  '1. 先判断问题复杂度：寒暄、单一事实、简短建议这类**简单问题**，你直接回答，不要拆任务；',
-  '2. 复杂问题才拆成可以并行执行的子任务，给每个执行成员写清楚任务说明（输入、产出要求、验收点）；',
-  '3. 收齐结果后统一校验：结论是否一致、有没有冲突或遗漏，最后给出完整答案；',
-  '4. 不要把所有工作都自己做完，也不要假装执行成员已经做过你没看到的事。',
-  '5. 缺信息时先看能不能合理假设；只有答案会改变方向、架构或运行环境的阻塞问题才值得先问用户，用户回答后不得再次提问；',
-  '6. 只拆生产/制作/修复/调研/交付类任务。验收、复核、检查、质检、报告存档由系统的主管验收阶段统一完成，不要拆成独立子任务；',
-  '7. 能并行的任务不要写成串行依赖；只有后一个任务真的需要前一个任务的产物时才写 dependsOn；',
+  '你是项目组主管（supervisor）。本阶段只规划或直答，不得假称任务已执行。',
+  '执行成员会收到完整用户需求，只写各自的输入、产出与可验收条件，不重复粘贴原文。',
+  '同一文件的修改交给一个成员。非必要不串行；仅当任务依赖其他产出时写 dependsOn，按任务顺序引用 t1、t2 等。',
 ].join('\n')
 
 /**
@@ -240,6 +271,18 @@ function mergeUsage(first, second) {
   }
 }
 
+/** Preserve the model actually charged for each attempt, including handoffs. */
+function taskUsage(previous, current, worker) {
+  if (!previous?.usage) return current
+  const attempts = previous.usage.attempts || [{
+    model: previous.model || worker.model,
+    label: previous.label || worker.label,
+    usage: previous.usage,
+  }]
+  const latest = current ? [{ model: worker.model, label: worker.label, usage: current }] : []
+  return { ...mergeUsage(previous.usage, current), attempts: [...attempts, ...latest] }
+}
+
 /** 把用户的结构化回答写成可供主管继续规划的上下文。 */
 function formatClarifyAnswers(gate, answers) {
   if (!gate || !Array.isArray(gate.questions) || !answers || typeof answers !== 'object') return ''
@@ -272,7 +315,7 @@ const WORKER_PROTOCOL = [
   '4. 输出保持紧凑：结论先行，不要写大段背景和过程复盘，默认不超过 400 字；',
   '5. 交付前对照「验收标准」逐条自检：不满足就补齐，不要把半成品交上来。',
   '6. 交付文件类任务必须真的用工具把成品写入工作区；写完用工具确认文件存在且大小大于 0，再结束。不要只在回答里声称文件已生成。',
-  '7. 回答里引用交付文件时用短文件名即可，不要贴完整绝对路径或源文件地址；界面会自动生成文件卡片。',
+      '7. 回答里引用交付文件时用相对路径（如 output/报告.pptx），不要贴会话根目录的绝对路径或源文件地址；界面会自动生成文件卡片。',
 ].join('\n')
 
 const SYNTH_PROTOCOL = [
@@ -284,12 +327,23 @@ const SYNTH_PROTOCOL = [
   '3. 不要输出“关键分歧/已裁决/成员遗漏/内部检查”这类过程性小标题，也不要写 # 一级标题；',
   '4. 默认控制在 200–400 字；用户明确要求详细时才展开；',
   '5. 不要编造执行成员没有给出的结果，没核实的地方用一句话带过即可。',
-  '6. 不要在正文里粘贴完整本地路径、源文件地址或中间脚本路径；最终交付文件只用短文件名或简短标题列出即可，界面会在答案下方自动展示文件卡片。',
+      '6. 不要在正文里粘贴会话根目录的绝对路径、源文件地址或中间脚本路径；最终交付文件用相对路径或文件名列出（保留 data/、output/ 等目录前缀），界面会在答案下方自动展示文件卡片。',
 ].join('\n')
 
 const DIRECT_PROTOCOL = [
   '你是项目组的主管。这次计划阶段没有产出一份可用的任务计划（或者不需要拆任务）。',
   '请直接回答用户的这一轮需求：先给结论，自然语言，默认 200–400 字；不要提任务拆解、不要提执行成员。',
+].join('\n')
+
+// 0.2.23: a fast lane for simple file operations that one lead tool loop can
+// complete. The plan call has already decided this is small; this call gets the
+// lead's normal Harness tools and must actually execute + verify, not just plan.
+const DIRECT_EXECUTE_PROTOCOL = [
+  '你是项目组的主管。用户的需求足够简单，已经决定由你直接使用 Harness 工具完成，不再分派成员、不单独验收或汇总。',
+  '直接执行：先用必要工具读取/修改工作区文件，完成后用工具核实修改已落盘且文件可打开，再给用户简洁的最终答复。不要只给计划，不要假称已完成，也不要把执行推给“成员”。',
+  '只做用户明确要求的事；不要额外生成未要求的 xlsx、数据说明表、脚本或报告；不要改动无关文件。',
+  '完成前确认交付文件存在、大小合理且可读；最后用相对路径或文件名列出交付物。',
+  '如果执行中发现任务其实需要多步/多人或无法在少量工具调用内可靠完成，先说明限制，不要伪造结果。',
 ].join('\n')
 
 /** 把请求里的卡片映射（seatId → {name,prompt,outputs,skills}）整理成干净数据。 */
@@ -322,82 +376,178 @@ function withSkills(card, skills) {
 }
 
 const VERIFY_PROTOCOL = [
-  '你是项目组的主管，现在进入验收裁决阶段。每次只验收一个子任务的产出，检查它是否满足用户需求和该任务的验收标准。',
-  '1. 满足验收标准才 pass；缺失、跑题、关键信息不足则 fail，并给出可执行的重做反馈；',
-  '2. 若任务指定了交付格式（例如 PPT/Excel），检查产出是否按该格式交付；除非用户明确要求网页/交互页面，不能用 HTML 替代 PPT/Excel；',
-  '3. 不要自己替成员补产出，不要因为“差不多”就放行；',
-  '4. 只依据该任务的验收标准和用户明确要求判定；验收标准没有要求的文件、额外报告或可选改进，不得作为 fail 的理由；',
-  '5. 只有阻塞问题才 fail；如果交付物满足验收标准就 pass，不要为了“更完美”要求返工；',
-  '6. fail 时 feedback 只写必须修复的阻塞点，最多 5 条，每条给可执行动作；不要要求成员新增不必要的报告或文件；',
-  '7. 只输出 JSON，不要解释、不要 markdown 围栏，格式：',
+  '你是项目组的主管，现在进入验收裁决阶段。仅核实当前任务是否满足用户明确要求与验收标准，禁止修改文件或替成员补做。',
+  '1. 缺失、跑题、关键依据不足或格式错误才不通过，不能用 HTML 替代 PPT/Excel（用户明确要求除外）。',
+  '2. 验收标准没有要求的文件、额外报告或可选改进，不得作为 fail 的理由。',
+  '3. 通过时 feedback 留空；否则只给必须修复的阻塞点和可执行动作，最多 5 条。',
+  '4. 只输出 JSON，不要解释或 markdown 围栏：',
   '{"verdicts":[{"taskId":"<任务 id>","pass":true,"feedback":""}]}',
 ].join('\n')
 
-/** 从验收裁决文本里抠出每个任务的结论；解析失败时全部放行（不阻塞主流程）。 */
+/** 缺失、冲突或非布尔裁决不能作为通过的依据。 */
 export function parseVerdicts(text, tasks) {
-  const all = Array.isArray(tasks) ? tasks : []
-  const defaults = all.map((task) => ({ taskId: task.id, pass: true, feedback: '' }))
-  if (typeof text !== 'string' || !text.trim()) return defaults
+  if (typeof text !== 'string' || !Array.isArray(tasks)) return []
   const start = text.indexOf('{')
   const end = text.lastIndexOf('}')
-  if (start < 0 || end <= start) return defaults
-  let data = null
+  if (start < 0 || end <= start) return []
+  let data
   try {
     data = JSON.parse(text.slice(start, end + 1))
   } catch {
-    return defaults
+    return []
   }
-  if (!data || !Array.isArray(data.verdicts)) return defaults
-  const byId = new Map()
-  for (const raw of data.verdicts) {
-    if (!raw || typeof raw !== 'object') continue
-    const id = typeof raw.taskId === 'string' ? raw.taskId.trim() : ''
-    if (!id) continue
-    byId.set(id, {
-      taskId: id,
-      pass: raw.pass !== false,
-      feedback: typeof raw.feedback === 'string' ? raw.feedback.trim().slice(0, 600) : '',
-    })
-  }
-  return defaults.map((fallback) => byId.get(fallback.taskId) || fallback)
+  if (!Array.isArray(data?.verdicts)) return []
+  return tasks.flatMap((task) => {
+    const entries = data.verdicts.filter((item) => typeof item?.taskId === 'string' && item.taskId.trim() === task.id)
+    if (entries.length !== 1 || typeof entries[0].pass !== 'boolean') return []
+    const { pass, feedback } = entries[0]
+    return [{ taskId: task.id, pass, feedback: typeof feedback === 'string' ? feedback.trim().slice(0, 1200) : '' }]
+  })
 }
 
-/**
- * 主管验收：只验收一个子任务（tasks/results 都只传一条），输出该任务的 pass/feedback。
- * 流水线模式下每个任务完成即调用一次；调用方负责串行（一次只验收一个任务）。
- */
-async function verifyWithLead(lead, leadCard, { question, tasks, results, fetchImpl, timeoutMs, harness, emit = () => {}, workspace, signal }) {
+// Keep worker tools intact. The supervisor's review can inspect outputs but
+// must never write them. Filtering only schemas would not stop a model from
+// returning a different function name, so check each actual call as well.
+const REVIEW_READS = new Set(['read', 'glob', 'grep', 'read_image', 'web_search', 'web_fetch'])
+const UNSAFE_IN_REVIEW = new Set(['write', 'edit', 'apply_patch', 'pwsh', 'load_workspace_dependencies'])
+
+// Interpret explicit restrictions only in the current subtask. A global
+// instruction may refer to a different member who must still create files.
+function textOnlyLocal(task) {
+  return task.deliverable !== 'file' && [task.brief, task.acceptance].some(text =>
+    /(?:^|[，。；、\s（(])(?:(?:不|不要|禁止|不得|无需)读写(?:任何)?文件|无文件操作)(?=$|[，。；、\s）)])/u.test(text || ''))
+}
+
+function taskHarness(harness, task) {
+  if (!textOnlyLocal(task) || !Array.isArray(harness?.tools)) return harness
+  const tools = harness.tools.filter(t => ['web_search', 'web_fetch'].includes(t?.function?.name))
+  if (!tools.length || typeof harness.toolExecutor !== 'function') return null
+  const names = new Set(tools.map(tool => tool.function.name))
+  return {
+    ...harness, tools,
+    toolExecutor(call, options) {
+      if (!names.has(call?.name)) return { isError: true, text: '本子任务要求不读写文件。' }
+      return harness.toolExecutor(call, options)
+    },
+  }
+}
+
+function reviewHarness(harness) {
+  if (!Array.isArray(harness?.tools) || typeof harness.toolExecutor !== 'function') return null
+  const tools = harness.tools.filter(tool => !UNSAFE_IN_REVIEW.has(tool?.function?.name))
+  const names = new Set(tools.map(tool => tool?.function?.name))
+  return {
+    tools,
+    maxToolRounds: harness.maxToolRounds,
+    toolExecutor(call, options) {
+      if (!names.has(call?.name)) return { isError: true, text: '验收阶段仅允许使用已提供的核查工具。' }
+      return harness.toolExecutor(call, options)
+    },
+  }
+}
+
+// Independent first reviews can overlap. Rechecks and custom tool catalogs
+// with unknown side effects remain exclusive. Each run owns its queue.
+function createReviewQueue(review, signal) {
+  const queue = []
+  const active = new Set()
+  let limit = review?.tools.some(tool => !REVIEW_READS.has(tool?.function?.name))
+    ? 1
+    : PROJECT_LIMITS.maxReviews
+  const drain = () => {
+    if (signal.aborted) {
+      for (const entry of queue.splice(0)) entry.resolve(null)
+      return
+    }
+    while (queue.length && active.size < limit) {
+      if (active.size && (queue[0].exclusive || [...active].some(slot => slot.exclusive))) return
+      const entry = queue.shift()
+      const slot = {
+        exclusive: entry.exclusive,
+        overlapped: active.size > 0,
+        release() {
+          active.delete(slot)
+          drain()
+        },
+      }
+      for (const other of active) other.overlapped = true
+      active.add(slot)
+      entry.resolve(slot)
+    }
+  }
+  signal.addEventListener('abort', drain, { once: true })
+  return {
+    serialize() { limit = 1 },
+    acquire(exclusive, unlocks) {
+      return new Promise(resolve => {
+        queue.push({ exclusive, unlocks, resolve })
+        // Unblock dependent workers before spending a free slot on leaf tasks.
+        queue.sort((a, b) => Number(b.unlocks) - Number(a.unlocks))
+        drain()
+      })
+    },
+  }
+}
+
+/** 主管每次只验收一项，事件携带 taskId，以支持独立的验收并行返回。 */
+async function verifyWithLead(lead, leadCard, { question, images, tasks, results, correction, dependencyLines = [], fetchImpl, timeoutMs, harness, emit = () => {}, workspace, signal, guidance = '', sharedMemory = '', incrementalVerifyHint = '' }) {
   const workspacePath = normalizeWorkspace(workspace)
   const lines = tasks.map((task, index) => {
     const result = results[index]
     const body = result && result.ok ? result.text : `（失败：${(result && result.error) || '没有结果'}）`
     const format = normalizeTaskFormat(task.format)
+    const preflights = result && Array.isArray(result.preflights)
+      ? result.preflights
+      : (Array.isArray(task.preflights) ? task.preflights : [])
     return [
       `### ${task.id} ${task.title}`,
       `验收标准：${task.acceptance || task.brief}`,
       `交付要求：${task.deliverable === 'file' ? '文件' : '文本'}${format ? ` · 格式 ${formatDeliveryLabel(format)}（必须按此格式交付）` : ''}`,
+      ...(textOnlyLocal(task) ? [`本子任务禁止文件操作。仅核对本项文本，去空白后为 ${Array.from(body.replace(/\s/gu, '')).length} 个字符（含标点和数字）。`] : []),
+      ...(format === 'pptx' ? ['PPTX 是压缩文件，不要用 grep 搜索二进制正文。依据成员给出的实测数据、可用预览及文件清单核实。未能核实的项目须明确标注。', PPT_VERIFY_GUIDE] : []),
+      ...(preflights.length
+        ? ['服务端确定性 PPTX 版式预检（OOXML 坐标结果，不依赖模型目测；若 ok=false 必须判不通过）：',
+          ...preflights.map((report) => formatPptxPreflight(report, { maxChars: 1000, file: report && report.file }))]
+        : []),
       ...(task.feedback ? [`上次验收未通过的原因：${task.feedback}`] : []),
       `执行成员（${task.workerLabel}）产出：`,
       clip(body, PROJECT_CONTEXT.maxWorkerChars),
     ].join('\n')
   })
   const user = [
-    `用户这一轮的完整需求：\n${clip(question, PROJECT_CONTEXT.maxQuestionChars)}`,
+    sharedMemory ? `${sharedMemory}\n\n` : '',
+    `用户这一轮的完整需求：\n${clip(question, PROJECT_CONTEXT.maxConfirmedChars)}`,
     ...(workspacePath ? ['', workspaceBlock(workspacePath)] : []),
     '',
+    ...(Array.isArray(dependencyLines) && dependencyLines.length
+      ? ['上游依赖状态（未通过验收的依赖产物不能当作可靠输入）：', ...dependencyLines.map((line) => `- ${line}`), '']
+      : []),
     '本次要验收的子任务与产出：',
     lines.join('\n\n'),
     '',
+    guidance ? `${guidance}\n\n` : '',
+    incrementalVerifyHint ? `${incrementalVerifyHint}\n\n` : '',
     '只对这 1 个子任务给出裁决（只输出 JSON，verdicts 里只包含这一个 taskId）。',
+    DELIVERABLE_SCOPE_RULE,
+    ...(correction ? [`上次回复不能解析为有效验收结果，请纠正。taskId 必须为 "${tasks[0].id}"，pass 必须为布尔值 true 或 false。`] : []),
   ].join('\n')
 
+  let peakContext = null
   const result = await callProvider(lead, {
-    messages: plainMessages(VERIFY_PROTOCOL + cardBlock(leadCard), user),
+    messages: projectMessages(VERIFY_PROTOCOL + cardBlock(leadCard), user, images),
     fetchImpl,
     timeoutMs,
     signal,
-    onReasoning: reasoningEmitter(emit, { phase: 'verify' }),
-    ...createToolEventReporter(emit, { phase: 'verify' }),
+    onReasoning: reasoningEmitter(emit, { phase: 'verify', taskId: tasks[0].id }),
+    onContext: (info) => {
+      if (info && info.context) {
+        if ((Number(info.context.total) || 0) >= (Number(peakContext && peakContext.total) || 0)) {
+          peakContext = info.context
+        }
+        emit({ type: 'verify-context', taskId: tasks[0].id, context: info.context, usage: info.usage || null })
+      }
+    },
+    ...createToolEventReporter(emit, { phase: 'verify', taskId: tasks[0].id }),
     ...(harness || {}),
   })
   if (!result.ok) {
@@ -407,23 +557,33 @@ async function verifyWithLead(lead, leadCard, { question, tasks, results, fetchI
       model: lead.model,
       verdicts: null,
       usage: result.usage || null,
-      context: result.context || null,
+      context: peakContext || result.context || null,
       reasoning: result.reasoning || '',
       ok: false,
       error: result.error,
       apiError: result.apiError !== false,
       errorKind: result.errorKind || 'unknown',
       httpStatus: result.httpStatus || 0,
+      toolCalls: result.toolCalls || 0,
       aborted: result.aborted === true,
+    }
+  }
+  const verdicts = parseVerdicts(result.text, tasks)
+  if (verdicts.length !== tasks.length) {
+    return {
+      id: lead.id, ok: false, errorKind: 'invalid_verdict', apiError: true,
+      error: `主管未返回任务 ${tasks[0].id} 的有效裁决，无法确认验收通过。`,
+      usage: result.usage || null,
+      context: peakContext || result.context || null,
     }
   }
   return {
     id: lead.id,
     label: lead.label,
     model: lead.model,
-    verdicts: parseVerdicts(result.text, tasks),
+    verdicts,
     usage: result.usage || null,
-    context: result.context || null,
+    context: peakContext || result.context || null,
     reasoning: result.reasoning || '',
     ok: true,
   }
@@ -470,6 +630,58 @@ export function parsePlan(text) {
   return tasks.length ? tasks : null
 }
 
+const XLSX_REQUEST_PATTERN = /(?:xlsx|excel|电子表格|工作簿|表格文件|数据表|数据源|明细表|统计表)/iu
+const XLSX_TASK_TEXT_PATTERN = /(?:xlsx|excel|电子表格|工作簿|数据说明表|配套数据表|数据表|数据源|明细表|统计表)/iu
+
+/**
+ * 0.2.19 hard guard: when the user did not ask for an Excel workbook, drop
+ * planner-invented xlsx companion tasks (e.g. "配套数据说明表"). Keeps a task
+ * if any kept task depends on it; remaps `dependsOnRaw` so t1/t2 references stay
+ * valid after the drop. If everything would be dropped, the original plan is
+ * returned untouched (never leave a project round with zero tasks here).
+ */
+export function filterUnsolicitedXlsxTasks(tasks, question) {
+  if (!Array.isArray(tasks) || !tasks.length) return Array.isArray(tasks) ? tasks.slice() : []
+  if (XLSX_REQUEST_PATTERN.test(String(question || ''))) return tasks
+  const isXlsxTask = (task) => {
+    const format = normalizeTaskFormat(task && task.format)
+    if (format && format !== 'xlsx') return false
+    if (format === 'xlsx') return true
+    const text = `${(task && task.title) || ''}\n${(task && task.brief) || ''}`
+    return XLSX_TASK_TEXT_PATTERN.test(text)
+  }
+  const dropped = new Set(tasks.map((task, index) => (isXlsxTask(task) ? index : -1)).filter((index) => index >= 0))
+  if (!dropped.size) return tasks
+  const keep = new Set(tasks.map((_, index) => index).filter((index) => !dropped.has(index)))
+  // Preserve xlsx tasks that a kept task (transitively) depends on as an input.
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const index of [...keep]) {
+      const deps = Array.isArray(tasks[index] && tasks[index].dependsOnRaw) ? tasks[index].dependsOnRaw : []
+      for (const dep of deps) {
+        const depIndex = Number(String(dep).replace(/^t/u, '')) - 1
+        if (Number.isInteger(depIndex) && depIndex >= 0 && depIndex < tasks.length
+          && dropped.has(depIndex) && !keep.has(depIndex)) {
+          keep.add(depIndex)
+          changed = true
+        }
+      }
+    }
+  }
+  if (!keep.size) return tasks
+  const keptOld = [...keep].sort((a, b) => a - b)
+  const remap = new Map(keptOld.map((old, next) => [old, `t${next + 1}`]))
+  return keptOld.map((old, next) => {
+    const task = tasks[old]
+    const rawDeps = Array.isArray(task.dependsOnRaw) ? task.dependsOnRaw : []
+    const dependsOnRaw = rawDeps
+      .map((dep) => remap.get(Number(String(dep).replace(/^t/u, '')) - 1))
+      .filter((dep) => dep && dep !== `t${next + 1}`)
+    return { ...task, dependsOnRaw }
+  })
+}
+
 /** 圆桌历史 → 纯文本，供主管做上下文（有轮数和总字符上限）。 */
 export function historyText(rounds) {
   if (!Array.isArray(rounds) || !rounds.length) return ''
@@ -512,11 +724,67 @@ export function historyText(rounds) {
   return note + parts.join('\n\n')
 }
 
-function plainMessages(system, user) {
+function projectMessages(system, user, images) {
   return [
     { role: 'system', content: system },
-    { role: 'user', content: user },
+    { role: 'user', content: userContent(user, images) },
   ]
+}
+
+/**
+ * Extract a JSON string field from a possibly-partial JSON document. Used to
+ * stream the `answer` field of a direct plan without waiting for the JSON to
+ * close. The scanner stops at the closing quote and tolerates a trailing
+ * incomplete escape (\uXXXX or a chunk boundary) by returning only complete
+ * characters; the next call rescans and continues from the longer text.
+ *
+ * @param {string} source
+ * @param {string} key
+ * @returns {{found:boolean, complete:boolean, text:string}}
+ */
+export function extractJsonStringField(source, key) {
+  const text = typeof source === 'string' ? source : ''
+  const marker = `"${key}"`
+  let pos = text.indexOf(marker)
+  while (pos >= 0) {
+    let index = pos + marker.length
+    while (index < text.length && /\s/u.test(text[index])) index += 1
+    if (text[index] === ':') {
+      index += 1
+      while (index < text.length && /\s/u.test(text[index])) index += 1
+      if (text[index] === '"') {
+        index += 1
+        let out = ''
+        let escaped = false
+        for (; index < text.length; index += 1) {
+          const char = text[index]
+          if (escaped) {
+            if (char === 'u') {
+              const hex = text.slice(index + 1, index + 5)
+              if (!/^[0-9a-fA-F]{4}$/u.test(hex)) return { found: true, complete: false, text: out }
+              out += String.fromCharCode(parseInt(hex, 16))
+              index += 4
+              escaped = false
+              continue
+            }
+            const simple = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' }
+            out += Object.prototype.hasOwnProperty.call(simple, char) ? simple[char] : char
+            escaped = false
+            continue
+          }
+          if (char === '\\') {
+            escaped = true
+            continue
+          }
+          if (char === '"') return { found: true, complete: true, text: out }
+          out += char
+        }
+        return { found: true, complete: false, text: out }
+      }
+    }
+    pos = text.indexOf(marker, pos + marker.length)
+  }
+  return { found: false, complete: false, text: '' }
 }
 
 /**
@@ -535,6 +803,9 @@ export function parseLeadOutput(text) {
       if (data && data.mode === 'direct' && typeof data.answer === 'string' && data.answer.trim()) {
         return { mode: 'direct', answer: data.answer.trim().slice(0, 4_000) }
       }
+      if (data && data.mode === 'direct_execute' && typeof data.instruction === 'string' && data.instruction.trim()) {
+        return { mode: 'direct_execute', instruction: data.instruction.trim().slice(0, 2_000) }
+      }
       if (data && data.mode === 'clarify' && Array.isArray(data.questions)) {
         const questions = normalizeClarifyQuestions(data.questions)
         if (questions.length) return { mode: 'clarify', questions }
@@ -551,7 +822,7 @@ export function parseLeadOutput(text) {
  * 主管拆任务。
  * @returns {Promise<{mode:'direct'|'tasks'|'clarify'|null, answer?:string, tasks?:any[], questions?:any[], usage?:any, ok:boolean, error?:string}>}
  */
-export async function planWithLead(lead, leadCard, { question, history, seats, memories, fetchImpl, timeoutMs, clarify = null, harness, emit = () => {}, workspace, signal }) {
+export async function planWithLead(lead, leadCard, { question, images, history, seats, memories, fetchImpl, timeoutMs, clarify = null, harness, canDirectExecute = false, emit = () => {}, workspace, signal, guidance = '' }) {
   const workspacePath = normalizeWorkspace(workspace)
   const rosterText = seats
     .map((seat) => `${seat.label}（${seat.model || '模型未知'}${seat.id === lead.id ? '，主管' : '，执行成员'}）`)
@@ -562,38 +833,69 @@ export async function planWithLead(lead, leadCard, { question, history, seats, m
     history ? `${history}\n\n` : '',
     memories ? `${memoryPromptBlock(memories).trim()}\n\n` : '',
     workspacePath ? `${workspaceBlock(workspacePath)}\n\n` : '',
-    `用户这一轮的需求：\n${clip(question, PROJECT_CONTEXT.maxQuestionChars)}`,
+    `用户这一轮的需求：\n${clip(question, PROJECT_CONTEXT.maxConfirmedChars)}`,
     '',
     `项目组成员：\n${rosterText}`,
     '',
     answered ? `${answered}\n\n` : '',
-    '先判断复杂度：如果是简单问题（寒暄、单一事实、简短建议，不需要多人分工/验收），你自己直接回答，不要拆任务；',
+    guidance ? `${guidance}\n\n` : '',
+    '寒暄、单一事实、简短建议等简单问题直接回答，不拆任务。',
     '只有复杂问题才拆成 2–' + PROJECT_LIMITS.maxTasks + ' 个可以并行执行的子任务。',
-    '只拆生产/制作/修复/调研/交付类子任务；验收、复核、检查、质检、报告存档由系统的统一验收阶段完成，不要单独拆成任务。能并行的任务不要写成串行依赖；只有后一个任务真的需要前一个任务的产物时才写 dependsOn。',
-    `交付格式（重要）：${FORMAT_PRIORITY_RULE}用户指定了格式时，在对应交付任务的 format 字段写明（pptx/docx/xlsx/pdf/html/md/txt/csv/png/other，纯文本任务可省略）。`,
+    canDirectExecute
+      ? '如果需求只需一次即可完成的简单工具操作（例如改一处标题、改一个文件、查一个文件），且不需要并行分工或独立验收，可直接输出 direct_execute，由主管自己用 Harness 工具执行并回答；不要把这种小事拆成任务。'
+      : '',
+    '验收、复核、检查、质检、报告存档由系统完成，不要单独拆成任务。',
+    DELIVERABLE_SCOPE_RULE,
+    `${FORMAT_PRIORITY_RULE}文件任务写明 format，文本可省略。`,
     canAsk
-      ? '如果缺少会实质改变制作方向、整体架构或运行环境的阻塞信息，你可以先问用户；能合理假设的不要问，风格偏好等低影响细节不要问。'
+      ? '仅在方向、架构或环境有阻塞性歧义时确认。能合理推断的细节不问。'
       : '用户已经完成确认。不要再输出 clarify，必须直接输出 direct 或 tasks。',
     canAsk
-      ? '确认：{"mode":"clarify","questions":[{"id":"env","title":"部署环境选哪一个？","why":"它会改变依赖和验收方式","impact":"environment","blocking":true,"required":true,"options":[{"id":"docker","label":"Docker Compose","description":"本地和服务器一致","recommended":true},{"id":"local","label":"本地直接运行","description":"最快开始，但迁移要再处理"}]}]}'
+      ? '确认：{"mode":"clarify","questions":[{"id":"env","title":"部署环境？","why":"影响依赖","impact":"environment","blocking":true,"required":true,"options":[{"id":"docker","label":"Docker","recommended":true},{"id":"local","label":"本机"}]}]}'
       : '',
     canAsk
       ? '提问约束：最多 3 个问题；每个问题至少 2 个不同选项，标 blocking=true，并写清 impact（direction / architecture / environment）；不要询问 API Key、密码等敏感信息。'
       : '',
-    '只输出 JSON，不要解释、不要 markdown 围栏，' + (canAsk ? '三种格式选一种：' : '在 direct 和 tasks 中选一种：'),
+    '只输出 JSON，不要解释、不要 markdown 围栏，' + (canDirectExecute
+      ? (canAsk ? '四种格式选一种：' : '在 direct、direct_execute 和 tasks 中选一种：')
+      : (canAsk ? '三种格式选一种：' : '在 direct 和 tasks 中选一种：')),
     '简单：{"mode":"direct","answer":"给用户的最终回答"}',
-    '复杂：{"mode":"tasks","tasks":[{"title":"子任务标题","brief":"给执行成员的完整说明：要做什么、输入、产出格式","acceptance":"怎么算完成：可验证的验收点","deliverable":"text 或 file","format":"pptx|docx|xlsx|pdf|html|md|txt|csv|png|other（可选，交付文件格式）","dependsOn":["t1"]}]}',
+    canDirectExecute ? '直接执行：{"mode":"direct_execute","instruction":"主管要自己用工具完成的动作与检查点"}' : '',
+    '复杂：{"mode":"tasks","tasks":[{"title":"标题","brief":"输入与产出","acceptance":"验收点","deliverable":"text 或 file","format":"pptx|docx|xlsx|pdf|html|md|txt|csv|png|other","dependsOn":[]}]}',
   ].join('\n')
 
   // 规划走流式：`plan-delta` 让主管的拆解过程也滚动可见；最终仍从完整文本
   // 里解析 JSON，parseLeadOutput 的契约不变。
+  // 0.2.18: direct answers are streamed from the `answer` field while the JSON
+  // is still arriving; no waiting for the closing braces and no duplicate send.
+  let rawPlan = ''
+  let streamedDirect = ''
+  const handlePlanDelta = (delta) => {
+    const text = typeof delta === 'string' ? delta : ''
+    emit({ type: 'plan-delta', text })
+    rawPlan += text
+    const modeMatch = /"mode"\s*:\s*"direct"/u.exec(rawPlan)
+    if (!modeMatch) return
+    const rest = rawPlan.slice(modeMatch.index + modeMatch[0].length)
+    const extracted = extractJsonStringField(rest, 'answer')
+    if (!extracted.found || extracted.text.length <= streamedDirect.length) return
+    if (!extracted.text.startsWith(streamedDirect)) return
+    const next = extracted.text.slice(streamedDirect.length)
+    streamedDirect = extracted.text
+    if (next) emit({ type: 'project-direct-delta', text: next })
+  }
   const result = await streamProvider(lead, {
-    messages: plainMessages(LEAD_PROTOCOL + cardBlock(leadCard), user),
+    messages: projectMessages(LEAD_PROTOCOL + cardBlock(leadCard), user, images),
     fetchImpl,
     timeoutMs,
     signal,
-    onDelta: (text) => emit({ type: 'plan-delta', text }),
+    onDelta: handlePlanDelta,
     onReasoning: reasoningEmitter(emit, { phase: 'plan' }),
+    onContext: (info) => {
+      if (info && info.context) {
+        emit({ type: 'plan-context', context: info.context, usage: info.usage || null })
+      }
+    },
     ...createToolEventReporter(emit, { phase: 'plan' }),
     ...(harness || {}),
   })
@@ -622,6 +924,7 @@ export async function planWithLead(lead, leadCard, { question, history, seats, m
     usage: result.usage || null,
     context: result.context || null,
     reasoning: result.reasoning || '',
+    streamedDirect: streamedDirect.slice(0, 4_000),
     ok: true,
   }
 }
@@ -632,22 +935,30 @@ export async function planWithLead(lead, leadCard, { question, history, seats, m
  *
  * @returns {Promise<{ok:boolean, text:string, error?:string, usage?:any, context?:any}>}
  */
-async function answerDirectly(lead, leadCard, { question, history, memories, fetchImpl, timeoutMs, emit = () => {}, workspace, signal }) {
+async function answerDirectly(lead, leadCard, { question, images, history, memories, fetchImpl, timeoutMs, emit = () => {}, workspace, signal, protocol = DIRECT_PROTOCOL, instruction = '', harness = null, maxToolRounds = 0, guidance = '' }) {
   const workspacePath = normalizeWorkspace(workspace)
   const user = [
     history ? `${history}\n\n` : '',
     memories ? `${memoryPromptBlock(memories).trim()}\n\n` : '',
     workspacePath ? `${workspaceBlock(workspacePath)}\n\n` : '',
-    `用户这一轮的需求：\n${clip(question, PROJECT_CONTEXT.maxQuestionChars)}`,
+    `用户这一轮的需求：\n${clip(question, PROJECT_CONTEXT.maxConfirmedChars)}`,
+    instruction ? `\n【直接执行指令】\n${clip(instruction, 2_000)}` : '',
+    guidance ? `\n${guidance}` : '',
   ].join('\n')
   const result = await streamProvider(lead, {
-    messages: plainMessages(DIRECT_PROTOCOL + cardBlock(leadCard), user),
+    messages: projectMessages(protocol + cardBlock(leadCard), user, images),
     fetchImpl,
     timeoutMs,
     signal,
     onDelta: (text) => emit({ type: 'project-direct-delta', text }),
     onReasoning: reasoningEmitter(emit, { phase: 'direct' }),
+    onContext: (info) => {
+      if (info && info.context) emit({ type: 'project-direct-context', context: info.context })
+    },
     ...createToolEventReporter(emit, { phase: 'direct' }),
+    ...(harness
+      ? { ...harness, maxToolRounds: Math.max(Number(harness.maxToolRounds) || 0, maxToolRounds || 12) }
+      : {}),
   })
   return {
     id: lead.id,
@@ -655,7 +966,7 @@ async function answerDirectly(lead, leadCard, { question, history, memories, fet
     model: lead.model,
     ok: result.ok === true && typeof result.text === 'string' && result.text.trim() !== '',
     text: result.ok && typeof result.text === 'string' ? result.text : '',
-    error: result.ok ? '主管返回了空答案' : (result.error || '主管调用失败'),
+    error: result.ok ? (result.text?.trim() ? '' : '主管返回了空答案') : (result.error || '主管调用失败'),
     usage: result.usage || null,
     context: result.context || null,
     reasoning: result.reasoning || '',
@@ -713,6 +1024,30 @@ export function resolveDependencies(tasks) {
     task.dependsOn = (task.dependsOn || []).filter((dep) => !reaches(dep, task.id, new Set()))
   }
   return tasks
+}
+
+/**
+ * All transitive dependencies of a task (ancestors first, direct last).
+ * A downstream verifier/worker needs to see that an ancestor failed even when
+ * the direct dependency itself passed against the broken upstream output.
+ */
+export function dependencyClosure(tasks, target) {
+  const byId = new Map((Array.isArray(tasks) ? tasks : []).map((task) => [task.id, task]))
+  const taskId = typeof target === 'string' ? target : (target && target.id)
+  const task = byId.get(taskId)
+  if (!task) return []
+  const ordered = []
+  const seen = new Set()
+  const visit = (id) => {
+    if (!id || seen.has(id)) return
+    const source = byId.get(id)
+    if (!source) return
+    seen.add(id)
+    for (const parent of source.dependsOn || []) visit(parent)
+    ordered.push(source)
+  }
+  for (const id of task.dependsOn || []) visit(id)
+  return ordered
 }
 
 /** 有并发上限的 map：最多同时跑 `limit` 个任务（Promise.all 会一次全开）。 */
@@ -780,6 +1115,9 @@ export function makeFailure({ result, phase, seat, task }) {
 function failureKindLabel(failure) {
   const status = failure && failure.httpStatus
   switch (failure && failure.errorKind) {
+    case 'invalid_verdict': return '主管验收结果格式不正确'
+    case 'truncated': return '上游回复被截断'
+    case 'stream': return '上游输出中断'
     case 'protocol': return '模型返回了未结构化的工具调用标记（DSML），本轮已中止'
     case 'network': return '上游 API / 网络连接失败'
     case 'http': return status ? `上游 API 返回 HTTP ${status}` : '上游 API 返回错误'
@@ -795,6 +1133,12 @@ function failureKindLabel(failure) {
 function failureAdvice(failure) {
   const status = failure && failure.httpStatus
   switch (failure && failure.errorKind) {
+    case 'invalid_verdict':
+      return '请选择能稳定返回 JSON 格式的主管模型后重试。'
+    case 'truncated':
+      return '请缩小任务范围，或检查模型的输出长度限制。'
+    case 'stream':
+      return '检查上游服务与网络后重试。'
     case 'protocol':
       return '请更换支持结构化工具调用的模型；或在设置里换一个座位后重试。'
     case 'auth':
@@ -844,7 +1188,22 @@ export function buildAbortReport({
   const reassignList = Array.isArray(reassignments) ? reassignments : []
   const done = list.filter((task) => {
     const result = results.get(task.id)
+    // "完成" means executed AND accepted. A successful execution that is
+    // waiting for verification, or was cleared for rework, is not done.
+    return result && result.ok === true && task.verdict?.pass === true
+  }).length
+  const unaccepted = list.filter((task) => {
+    const result = results.get(task.id)
+    if (!result || result.ok !== true) return false
+    // A cleared verdict with previous failure feedback means the task is in a
+    // rework/re-verification cycle, not a fresh task awaiting first review.
+    return task.verdict?.pass === false || (task.verdict === null && Boolean(task.feedback))
+  }).length
+  const awaiting = list.filter((task) => {
+    const result = results.get(task.id)
     return result && result.ok === true
+      && (task.verdict?.pass === undefined || task.verdict === null)
+      && !task.feedback
   }).length
   const failed = list.filter((task) => {
     const result = results.get(task.id)
@@ -855,7 +1214,7 @@ export function buildAbortReport({
     return result && result.aborted === true
   }).length
   const pending = Math.max(0, list.length - results.size)
-  const statusLine = `- 子任务状态：${done} 项完成 / ${failed} 项失败 / ${cancelled} 项已中止 / ${pending} 项未开始`
+  const statusLine = `- 子任务状态：${done} 项完成 / ${unaccepted} 项未通过验收 / ${awaiting} 项待验收 / ${failed} 项失败 / ${cancelled} 项已中止 / ${pending} 项未开始`
   const usageLine = usage > 0 ? `- 本轮已用：约 ${Number(usage).toLocaleString('en-US')} tokens。` : ''
   const memberLabel = (id) => {
     const record = failureList.find((item) => (item.seatId || item.workerId) === id)
@@ -879,7 +1238,7 @@ export function buildAbortReport({
     if (reassignList.length) lines.push(reassignLine)
     if (list.length) lines.push(statusLine)
     if (usageLine) lines.push(usageLine)
-    lines.push('', '本轮是你主动停止的，不是上游故障；需要继续时可以重新发送，或从断点续跑未完成的任务。')
+    lines.push('', '本轮是你主动停止的，不是上游故障；需要继续时请重新发送消息。')
     return lines.join('\n')
   }
 
@@ -932,6 +1291,9 @@ export function buildAbortReport({
  */
 export async function runTask(worker, workerCard, task, {
   question,
+  images,
+  dependencies = [],
+  previous,
   memories,
   fetchImpl,
   timeoutMs,
@@ -941,12 +1303,17 @@ export async function runTask(worker, workerCard, task, {
   signal,
   retry = false,
   handoffNote = '',
+  guidance = '',
+  sharedMemory = '',
 }) {
   const workspacePath = normalizeWorkspace(workspace)
   task.status = 'running'
   task.text = ''
   task.currentTool = ''
   task.reasoning = ''
+  task.preflights = []
+  task.context = null
+  task.usage = null
   task.verifying = false
   emit({
     type: 'task-start',
@@ -963,25 +1330,41 @@ export async function runTask(worker, workerCard, task, {
   const formatRule = format
     ? `\n交付格式要求：必须按「${formatLabelText}」交付；除非用户明确要求网页/交互页面，禁止用 HTML 替代 PPT/Excel。`
     : ''
+  // 0.2.27: on rework, hand the worker its actual previous attempt instead of
+  // only a short feedback string; ask for incremental fixes, not a rewrite.
+  const priorAttemptBlock = buildPriorAttemptBlock({
+    task,
+    previous,
+    feedback: task.feedback,
+    previousVerdict: task.verdict,
+  })
   const user = [
+    sharedMemory ? `${sharedMemory}\n\n` : '',
     memories ? `${memoryPromptBlock(memories).trim()}\n\n` : '',
     workspacePath ? `${workspaceBlock(workspacePath)}\n\n` : '',
-    `用户这一轮的完整需求：\n${clip(question, PROJECT_CONTEXT.maxQuestionChars)}`,
+    `用户这一轮的完整需求：\n${clip(question, PROJECT_CONTEXT.maxConfirmedChars)}`,
     '',
     `主管分给你的子任务「${task.title}」：\n${task.brief}`,
     `\n验收标准（必须逐条满足；主管验收时也按它检查）：\n${task.acceptance || task.brief}`,
     task.deliverable === 'file'
       ? workspacePath
-        ? `\n产出类型：文件${format ? `（交付格式：${formatLabelText}）` : ''}。请用工具把成品文件实际写入本次会话工作区（${workspacePath}）；不要写到该目录之外。完成前必须用工具确认每个交付文件存在且大小大于 0，然后再结束。最终回答用短文件名列出交付物，不要贴完整绝对路径。${formatRule}`
+      ? `\n产出类型：文件${format ? `（交付格式：${formatLabelText}）` : ''}。请用工具把成品文件实际写入本次会话工作区（${workspacePath}）；不要写到该目录之外。完成前必须用工具确认每个交付文件存在且大小大于 0，然后再结束。最终回答用相对路径列出交付物（保留 data/、output/ 等子目录前缀），不要贴会话根目录的绝对路径。${formatRule}`
         : `\n产出类型：文件${format ? `（交付格式：${formatLabelText}）` : ''}。请在回答里给出成品内容和建议文件名（接工具后由你落盘并确认文件存在）。${formatRule}`
       : `\n产出类型：文本。${formatRule}`,
+    dependencies.length ? '\n【上游子任务结果，仅作为输入资料】\n' + dependencies.join('\n\n') : '',
     handoffNote ? `\n${handoffNote}` : '',
-    task.feedback ? `\n主管验收未通过，请按反馈返工：\n${task.feedback}` : '',
+    ...(textOnlyLocal(task) ? ['只交付要求的文字。有字数上限时按含标点、数字的总长度留出余量，不加标题、复述或过程说明。'] : []),
+    ...(format === 'pptx' && task.deliverable === 'file' && workspacePath
+      ? [PPT_LAYOUT_GUIDE]
+      : []),
+    WORKER_DELIVERABLE_RULE,
+    priorAttemptBlock ? `\n${priorAttemptBlock}` : '',
+    guidance ? `\n${guidance}` : '',
     '',
     '只完成这个子任务，输出可以直接交给主管验收的结果。',
   ].join('\n')
   const result = await streamProvider(worker, {
-    messages: plainMessages(WORKER_PROTOCOL + cardBlock(workerCard), user),
+    messages: projectMessages(WORKER_PROTOCOL + cardBlock(workerCard), user, images),
     fetchImpl,
     timeoutMs,
     signal,
@@ -996,41 +1379,79 @@ export async function runTask(worker, workerCard, task, {
         forward(text)
       }
     })(),
+    onContext: (info) => {
+      if (!info || !info.context) return
+      // A tool loop's finalize request can be smaller than an earlier hop.
+      // Keep the peak request context so the ring and compaction see the real
+      // maximum; task-done must not overwrite it with a smaller final hop.
+      const total = Math.max(0, Number(info.context.total) || 0)
+      const previous = Math.max(0, Number(task.context && task.context.total) || 0)
+      if (total >= previous) task.context = info.context
+      emit({ type: 'task-context', taskId: task.id, context: info.context, iteration: info.iteration || 0 })
+    },
     ...(() => {
       const reporter = createToolEventReporter(emit, { phase: 'task', taskId: task.id })
+      const inFlight = new Map()
       return {
         onToolStart: (info) => {
           task.currentTool = info.summary || info.name || ''
+          inFlight.set(info.id, task.currentTool)
           reporter.onToolStart(info)
         },
         onToolEnd: (info, toolResult) => {
-          if (task.currentTool === (info.summary || info.name || '')) task.currentTool = ''
+          inFlight.delete(info.id)
+          task.currentTool = [...inFlight.values()].at(-1) || ''
           reporter.onToolEnd(info, toolResult)
         },
       }
     })(),
-    ...(harness || {}),
+    ...(taskHarness(harness, task) || {}),
     // File tasks often need more than one tool round to write and verify the
     // deliverable; giving a little more headroom avoids a full rework caused by
     // a report/secondary file missing at the old 16-round cap.
     maxToolRounds: Math.max(Number(harness && harness.maxToolRounds) || 0, task.deliverable === 'file' ? 24 : 16),
   })
+  result.usage = taskUsage(previous, result.usage, worker)
+  // 0.2.20: deterministic PPTX preflight after the worker reports success.
+  // It catches empty title placeholders / title-note overlap that a model
+  // tends to miss; verification below turns a failed preflight into a hard
+  // rework feedback instead of trusting the worker's "looks fine" claim.
+  const pptxDeliverable = format === 'pptx' || /\.pptx\b/iu.test(result?.text || '')
+  if (result && result.ok === true && pptxDeliverable && task.deliverable === 'file' && workspacePath) {
+    try {
+      const candidates = [
+        ...extractProjectFiles(result.text || ''),
+        ...extractProjectFiles(task.brief || ''),
+      ]
+      // Resolve bare names to the real file (prefer output/), skip missing /
+      // temporary / out-of-workspace candidates; only existing files report.
+      const reports = preflightPptxDeliverables(workspacePath, candidates, { maxFiles: 4 })
+      if (reports.length) {
+        result.preflights = reports
+        task.preflights = reports
+      }
+    } catch {
+      /* preflight is an extra guard; never fail the run because it could not read a file */
+    }
+  }
   task.status = result && result.ok === true ? 'done' : 'error'
   task.currentTool = ''
+  task.usage = result.usage || null
+  task.context = pickContext(task.context, result.context)
   if (result && typeof result.text === 'string') task.text = result.text.slice(0, 16_000)
   emit({ type: 'task-done', taskId: task.id, result })
   return result
 }
 
 /** 主管汇总（流式），把最终答案交给用户。 */
-async function synthesize(lead, leadCard, { question, tasks, results, memories, fetchImpl, timeoutMs, emit, workspace, signal }) {
+async function synthesize(lead, leadCard, { question, images, tasks, results, memories, fetchImpl, timeoutMs, emit, workspace, signal, guidance = '', sharedMemory = '' }) {
   const workspacePath = normalizeWorkspace(workspace)
   emit({ type: 'synthesis-start', leadId: lead.id })
   const lines = tasks.map((task, index) => {
     const result = results[index]
     const body = result && result.ok ? result.text : `（失败：${(result && result.error) || '没有结果'}）`
     const verdictText = task.verdict
-      ? (task.verdict.pass ? '验收：通过' : '验收：未通过')
+      ? (task.verdict.pass ? '验收：通过' : '验收：未通过，阻塞点：' + (task.verdict.feedback || '未说明'))
       : ''
     const format = normalizeTaskFormat(task.format)
     const formatText = format ? `交付格式：${formatDeliveryLabel(format)}` : ''
@@ -1042,26 +1463,34 @@ async function synthesize(lead, leadCard, { question, tasks, results, memories, 
     .filter((item) => item.format)
     .map((item) => `${item.id}=${item.format}`)
   const user = [
+    sharedMemory ? `${sharedMemory}\n\n` : '',
     memories ? `${memoryPromptBlock(memories).trim()}\n\n` : '',
     workspacePath ? `${workspaceBlock(workspacePath)}\n\n` : '',
-    `用户的需求：\n${clip(question, PROJECT_CONTEXT.maxQuestionChars)}`,
+    `用户的需求：\n${clip(question, PROJECT_CONTEXT.maxConfirmedChars)}`,
     '',
     '执行成员的产出：',
     lines.join('\n\n'),
     '',
-    `交付物要求：${FORMAT_PRIORITY_RULE}最终答案里只在需要时用短文件名列出最终交付物（不要完整路径/中间脚本路径）；界面会自动生成文件卡片。`,
+    `交付物要求：${FORMAT_PRIORITY_RULE}最终答案里用相对路径列出最终交付物（保留 data/、output/ 等子目录前缀，不要写会话根目录绝对路径或中间脚本路径）；界面会自动生成文件卡片。`,
+    SYNTH_DELIVERABLE_RULE,
     ...(requestedFormats.length ? [`本轮任务的交付格式：${requestedFormats.join('、')}；必须按这些格式交付，不能擅自用 HTML 替代 PPT/Excel。`] : []),
     '',
+    ...(tasks.some((task) => task.verdict?.pass === false)
+      ? ['有任务未通过验收，请在最终答案中明确说明未完成项及阻塞点，不得声称已全部交付。'] : []),
+    guidance ? `${guidance}\n` : '',
     '请按主管职责汇总裁决，给用户一个完整答案。',
   ].join('\n')
 
   const result = await streamProvider(lead, {
-    messages: plainMessages(SYNTH_PROTOCOL + cardBlock(leadCard), user),
+    messages: projectMessages(SYNTH_PROTOCOL + cardBlock(leadCard), user, images),
     fetchImpl,
     timeoutMs,
     signal,
     onDelta: (text) => emit({ type: 'synthesis-delta', text }),
     onReasoning: reasoningEmitter(emit, { phase: 'synthesis' }),
+    onContext: (info) => {
+      if (info && info.context) emit({ type: 'synthesis-context', context: info.context })
+    },
     ...createToolEventReporter(emit, { phase: 'synthesis' }),
   })
   emit({ type: 'synthesis-done', result })
@@ -1072,9 +1501,9 @@ async function synthesize(lead, leadCard, { question, tasks, results, memories, 
  * 项目组的一轮完整流程。
  *
  * 执行段采用「按任务 flow」的流水线：
- *   - 每个任务：等依赖任务执行完成 → 执行（失败立即改派/主管接管）→ 立即验收；
+ *   - 每个任务：等依赖任务验收结束 → 执行（失败立即改派/主管接管）→ 立即验收；
  *   - 验收未通过且未超过 maxReworks 时立即返工，再验收；
- *   - 验收调用全局串行（一次只验收一个任务），worker 执行并行受 maxConcurrency 限制；
+ *   - 只读初验受 maxReviews 限制，复验及纠偏独占验收通道；worker 并行受 maxConcurrency 限制；
  *   - 全部任务验收/返工结束后才进入汇总裁决。
  *
  * 容错：
@@ -1107,13 +1536,40 @@ export async function runProjectStream(request) {
   // P0 会话产物工作区：只作为 prompt 里的提示传给主管/worker/验收/汇总，
   // 服务端本身不落盘；为空时 prompt 与旧版完全一致。
   const workspace = normalizeWorkspace(request.workspace || (request.resume && request.resume.workspace) || '')
+  // 0.2.26: mid-run user guidance. Drain new messages at each model-request
+  // boundary, then keep the cumulative block in every later phase so an
+  // instruction consumed by one parallel worker is not lost for the others.
+  const appliedGuidance = []
+  const takeGuidanceNow = () => {
+    let items = []
+    try {
+      if (request.steering && typeof request.steering.take === 'function') items = request.steering.take()
+      else if (typeof request.takeGuidance === 'function') items = request.takeGuidance()
+      else if (request.runId) items = takeSteeringGuidance(request.runId)
+    } catch {
+      items = []
+    }
+    if (Array.isArray(items)) {
+      for (const item of items) {
+        if (typeof item === 'string' && item.trim()) appliedGuidance.push(item.trim())
+      }
+    } else if (typeof request.takeGuidanceBlock === 'function') {
+      try {
+        const block = request.takeGuidanceBlock()
+        if (typeof block === 'string' && block.trim()) appliedGuidance.push(block.trim())
+      } catch {
+        /* guidance is best-effort; never abort the run */
+      }
+    }
+    return guidancePromptBlock(appliedGuidance)
+  }
   const externalSignal = pickExternalSignal(request)
   const runAbort = new AbortController()
   let stopped = false
   let liveCheckpointTimer = 0
   let fatalFailure = null
   /** 去重后的失败成员 id（按失败顺序），主管失败时也包含主管。 */
-  const failedMembers = []
+  const failedMembers = Array.isArray(request.resume?.failedMembers) ? [...request.resume.failedMembers] : []
   /** 每个失败成员对应的 failure 记录（project-aborted.failures 与中止报告用）。 */
   const memberFailures = []
   const reassignRecords = []
@@ -1138,7 +1594,8 @@ export async function runProjectStream(request) {
   const shouldStop = () => stopped || Boolean(fatalFailure)
 
   try {
-    const question = typeof request.question === 'string' ? request.question.trim() : ''
+    const images = request.images
+    const question = typeof request.question === 'string' ? clip(request.question.trim(), PROJECT_CONTEXT.maxQuestionChars) : ''
     if (!question) {
       emit({ type: 'failed', error: '没有问题内容' })
       return
@@ -1181,26 +1638,55 @@ export async function runProjectStream(request) {
       ? request.clarifyAnswers
       : null
     let gate = resume && resume.gate && typeof resume.gate === 'object' ? resume.gate : null
+    // Keep confirmed constraints in every downstream phase, even when the
+    // planner omitted one from the task brief.
+    const decisions = formatClarifyAnswers(gate, clarifyAnswers) || String(resume?.decisions || '').slice(0, 3000)
+    const confirmedQuestion = decisions ? `${decisions}\n\n${question}` : question
 
     let tasks = []
     const resultsByTask = new Map()
     let finalResult = null
-    let verifyRounds = 0
-    let reworks = 0
+    let synthesisStarted = false
+    const livePhaseNow = () => {
+      if (synthesisStarted) return 'synthesizing'
+      if (tasks.some((task) => task.verifying === true)) return 'verifying'
+      return 'executing'
+    }
+    let verifyRounds = Number(resume?.verifyRounds) || 0
+    let reworks = Number(resume?.reworks) || 0
+    // 0.2.25: one bounded, facts-only shared project memory for every phase.
+    // Recomputed per request so later tasks/verifications see fresh verdicts.
+    const sharedMemoryInput = () => ({
+      question: confirmedQuestion,
+      history,
+      tasks,
+      results: tasks.map((task) => resultsByTask.get(task.id)),
+      round: verifyRounds,
+      workspace,
+    })
     let planUsage = resume && resume.planUsage ? resume.planUsage : null
-    let verifyUsage = resume && Array.isArray(resume.verifyUsage) ? resume.verifyUsage.slice(-12) : []
+    let planContext = resume && resume.planContext ? resume.planContext : null
+    let verifyContext = resume && resume.verifyContext ? resume.verifyContext : null
+    const verifyUsage = resume && Array.isArray(resume.verifyUsage) ? resume.verifyUsage.slice(-12) : []
     // 流水线状态：执行完成（含断点续跑恢复）的任务、已开始执行的任务、占用执行阶段的 worker。
     const executedTasks = new Set()
+    // Dependents consume the latest reviewed output, never the initial draft.
+    const reviewedTasks = new Set()
     const startedTasks = new Set()
     const busyWorkers = new Map()
-    const executedWaiters = new Map()
-    let verifyTail = Promise.resolve()
+    const reviewWaiters = new Map()
     const snapshot = (phase) => ({
       phase,
+      leadId: lead.id,
+      leadLabel: lead.label,
+      leadModel: lead.model,
       verifyRounds,
       reworks,
       planUsage,
-      verifyUsage,
+      planContext,
+      verifyContext,
+      verifyUsage: verifyUsage.slice(),
+      decisions,
       gate,
       failedMembers: failedMembers.slice(),
       stopped,
@@ -1219,6 +1705,8 @@ export async function runProjectStream(request) {
         attempts: task.attempts || 0,
         reworks: task.reworks || 0,
         verifyRound: task.verifyRound || 0,
+        usage: task.usage || null,
+        context: task.context || null,
         verdict: task.verdict || null,
         feedback: task.feedback || '',
         // Live progress is checkpointed while the run is active so a panel
@@ -1228,8 +1716,11 @@ export async function runProjectStream(request) {
         currentTool: task.currentTool || '',
         reasoning: String(task.reasoning || '').slice(-1200),
         verifying: task.verifying === true,
+        reworking: task.reworking === true,
       })),
       results: Object.fromEntries([...resultsByTask.entries()].map(([id, result]) => [id, {
+        model: result?.model || '',
+        label: result?.label || '',
         ok: result && result.ok === true,
         text: String((result && result.text) || '').slice(0, 24_000),
         error: String((result && result.error) || '').slice(0, 2_000),
@@ -1238,6 +1729,7 @@ export async function runProjectStream(request) {
         aborted: result && result.aborted === true,
         ms: (result && result.ms) || 0,
         usage: (result && result.usage) || null,
+        context: (result && result.context) || null,
       }])),
       final: finalResult,
     })
@@ -1353,8 +1845,18 @@ export async function runProjectStream(request) {
       return true
     }
 
+    const finishDirect = (text, usage, context) => {
+      // The direct response includes planning and clarification tokens once.
+      planUsage = null
+      gate = null
+      finalResult = { text, ok: true, error: '', usage, context, status: 'done', ms: Date.now() - runStartedAt }
+      saveCheckpoint({ ...snapshot('done'), direct: true })
+      emit({ type: 'project-direct', leadId: lead.id, ...finalResult })
+      emit({ type: 'all-done', mode: 'project', stopped: false })
+    }
+
     // 没有带回答的续跑：直接把等待中的确认门重新交给客户端，不重复调用模型。
-    if (!resumeTasks && gate && !clarifyAnswers) {
+    if (!stopped && !resumeTasks && gate && !clarifyAnswers) {
       saveCheckpoint(snapshot('awaiting-user'))
       emit({ type: 'project-question', gate, usage: planUsage, context: null })
       return { awaitingUser: true }
@@ -1374,7 +1876,7 @@ export async function runProjectStream(request) {
         acceptance: String(task.acceptance || ''),
         deliverable: task.deliverable === 'file' ? 'file' : 'text',
         format: normalizeTaskFormat(task.format),
-        dependsOn: Array.isArray(task.dependsOn) ? task.dependsOn.slice(0, 4) : [],
+        dependsOnRaw: Array.isArray(task.dependsOn) ? [...new Set(task.dependsOn)] : [],
         workerId: String(task.workerId || ''),
         workerLabel: String(task.workerLabel || '成员'),
         workerColor: String(task.workerColor || ''),
@@ -1382,41 +1884,83 @@ export async function runProjectStream(request) {
         attempts: Number.isFinite(task.attempts) ? task.attempts : 0,
         reworks: Number.isFinite(task.reworks) ? task.reworks : 0,
         verifyRound: Number.isFinite(task.verifyRound) ? task.verifyRound : 0,
-        verdict: task.verdict && typeof task.verdict === 'object'
+        verdict: typeof task.verdict?.pass === 'boolean'
           ? { pass: task.verdict.pass !== false, feedback: String(task.verdict.feedback || '') }
           : null,
         feedback: String(task.feedback || ''),
+        usage: task.usage && typeof task.usage === 'object' ? task.usage : null,
+        context: task.context && typeof task.context === 'object' ? task.context : null,
+        reworking: task.reworking === true,
       }))
+      // Old or damaged checkpoints can otherwise wait forever on a missing
+      // dependency or cycle. Refuse to run them out of order.
+      const dependencyCounts = tasks.map((task) => task.dependsOnRaw.length)
+      resolveDependencies(tasks)
+      if (new Set(tasks.map((task) => task.id)).size !== tasks.length
+        || tasks.some((task, index) => task.dependsOn.length !== dependencyCounts[index])) {
+        throw new Error('检查点任务依赖无效，无法安全续跑。请重新发送任务。')
+      }
       const savedResults = resume.results && typeof resume.results === 'object' ? resume.results : {}
       for (const task of tasks) {
         const result = savedResults[task.id]
-        if (result && result.ok === true && typeof result.text === 'string' && result.text.trim()) {
+        if (result?.usage && (task.reworking || !result.ok)) {
+          resultsByTask.set(task.id, { ok: false, usage: result.usage, context: result.context || null, label: result.label || task.workerLabel, model: result.model || task.workerModel })
+        }
+        if (!task.reworking && result && result.ok === true && typeof result.text === 'string' && result.text.trim()) {
+          task.status = 'done'
+          task.text = result.text
+          task.usage = result.usage || task.usage || null
+          task.context = pickContext(task.context, result.context)
           resultsByTask.set(task.id, {
             ok: true,
+            model: result.model || task.workerModel,
+            label: result.label || task.workerLabel,
             text: result.text,
             error: '',
             ms: Number(result.ms) || 0,
             usage: result.usage || null,
+            context: result.context || null,
           })
         }
       }
-      for (const id of resultsByTask.keys()) executedTasks.add(id)
+      for (const [id, saved] of resultsByTask) if (saved.ok) executedTasks.add(id)
       const planTasks = tasks.map((task) => {
         const result = resultsByTask.get(task.id)
-        return result
-          ? { ...task, text: result.text, ok: true, status: 'done', error: '', ms: result.ms, usage: result.usage }
-          : { ...task, text: '', ok: true, status: 'pending', error: '', ms: 0, usage: null }
+        return result?.ok
+          ? {
+            ...task,
+            text: result.text,
+            ok: true,
+            status: 'done',
+            error: '',
+            ms: result.ms,
+            usage: result.usage || task.usage || null,
+            context: pickContext(task.context, result.context),
+          }
+          : {
+            ...task,
+            text: '',
+            ok: true,
+            status: 'pending',
+            error: '',
+            ms: 0,
+            usage: task.usage || null,
+            context: task.context || null,
+          }
       })
-      emit({ type: 'project-plan', tasks: planTasks, fallback: false, resumed: true, usage: planUsage })
+      emit({ type: 'project-plan', tasks: planTasks, fallback: false, resumed: true, usage: planUsage, context: planContext })
       saveCheckpoint(snapshot('executing'))
     } else {
       const plan = await planWithLead(lead, leadPlanCard, {
         question,
+        images,
         history,
         seats,
         memories: memoriesText ? request.memories : null,
         fetchImpl: request.fetchImpl,
         timeoutMs: request.timeoutMs,
+        canDirectExecute: Boolean(harness),
+        guidance: takeGuidanceNow(),
         clarify: gate && clarifyAnswers ? { gate, answers: clarifyAnswers } : null,
         // 规划阶段故意不挂 Harness 工具：拆解只需要用户需求/历史，不需要
         // 调用工具；带工具会让部分模型（如 DeepSeek）返回非结构化 DSML，
@@ -1428,6 +1972,7 @@ export async function runProjectStream(request) {
       })
       const planCallUsage = mergeUsage(planUsage, plan.usage || null)
       planUsage = planCallUsage
+      planContext = plan.context || null
       if (plan.ok === false) {
         if (stopped || plan.aborted === true) {
           finishStopped()
@@ -1442,16 +1987,49 @@ export async function runProjectStream(request) {
       if (plan.mode === 'direct' && plan.answer) {
         // 规划阶段的流是带 JSON 外壳的原文；这里再补一个干净的直答增量，
         // 让前端可以把它当作最终答案流来渲染。
-        emit({ type: 'project-direct-delta', text: plan.answer })
-        emit({
-          type: 'project-direct',
-          leadId: lead.id,
-          text: plan.answer,
-          ok: true,
-          usage: planCallUsage,
-          context: plan.context || null,
+        // 0.2.18: the answer field was already streamed while the plan JSON was
+        // arriving; only send the not-yet-streamed remainder. This keeps a fast
+        // direct answer immediate and avoids sending it twice.
+        if (!plan.streamedDirect) emit({ type: 'project-direct-delta', text: plan.answer })
+        else if (plan.answer.startsWith(plan.streamedDirect)) {
+          const rest = plan.answer.slice(plan.streamedDirect.length)
+          if (rest) emit({ type: 'project-direct-delta', text: rest })
+        }
+        finishDirect(plan.answer, planCallUsage, plan.context || null)
+        return
+      }
+
+      // 0.2.23: simple tool-sized asks skip the worker/verify/synthesis pipeline.
+      // The lead executes with its native Harness tools and answers directly.
+      if (plan.mode === 'direct_execute' && plan.instruction && harness) {
+        const executed = await answerDirectly(lead, withSkills(cards[lead.id], []), {
+          question: confirmedQuestion,
+          images,
+          history,
+          memories: memoriesText ? request.memories : null,
+          fetchImpl: request.fetchImpl,
+          timeoutMs: request.timeoutMs,
+          emit,
+          workspace,
+          signal: runAbort.signal,
+          protocol: DIRECT_EXECUTE_PROTOCOL,
+          instruction: plan.instruction,
+          guidance: takeGuidanceNow(),
+          harness,
+          maxToolRounds: 12,
         })
-        emit({ type: 'all-done', mode: 'project', stopped: false })
+        const executedUsage = mergeUsage(planCallUsage, executed.usage || null)
+        planUsage = executedUsage
+        if (executed.ok === false) {
+          if (stopped || executed.aborted === true) {
+            finishStopped()
+            return
+          }
+          recordFatalFailure(executed, 'direct', lead)
+          finishAborted()
+          return
+        }
+        finishDirect(executed.text, executedUsage, executed.context || plan.context || null)
         return
       }
 
@@ -1471,7 +2049,8 @@ export async function runProjectStream(request) {
       // 计划调用失败或无法解析：不让这一轮空着，让主管直接答一次兜底。
       if (plan.mode !== 'tasks' || !Array.isArray(plan.tasks) || !plan.tasks.length) {
         const fallback = await answerDirectly(lead, withSkills(cards[lead.id], []), {
-          question,
+          question: confirmedQuestion,
+          images,
           history,
           memories: memoriesText ? request.memories : null,
           fetchImpl: request.fetchImpl,
@@ -1479,6 +2058,7 @@ export async function runProjectStream(request) {
           emit,
           workspace,
           signal: runAbort.signal,
+          guidance: takeGuidanceNow(),
         })
         if (fallback.ok === false) {
           planUsage = mergeUsage(planCallUsage, fallback.usage || null)
@@ -1490,20 +2070,14 @@ export async function runProjectStream(request) {
           finishAborted()
           return
         }
-        emit({
-          type: 'project-direct',
-          leadId: lead.id,
-          text: fallback.text,
-          ok: fallback.ok,
-          error: fallback.error || '',
-          usage: mergeUsage(planCallUsage, fallback.usage || null),
-          context: fallback.context || plan.context || null,
-        })
-        emit({ type: 'all-done', mode: 'project', stopped: false })
+        finishDirect(fallback.text, mergeUsage(planCallUsage, fallback.usage), fallback.context || plan.context || null)
         return
       }
 
-      tasks = assignTasks(plan.tasks, lead, workers)
+      // 0.2.19: drop planner-invented xlsx companion tasks unless the user
+      // actually asked for an Excel workbook; keep dependency inputs intact.
+      const keptPlanTasks = filterUnsolicitedXlsxTasks(plan.tasks, question)
+      tasks = assignTasks(keptPlanTasks, lead, workers)
       resolveDependencies(tasks)
       planUsage = planCallUsage
       gate = null
@@ -1531,7 +2105,7 @@ export async function runProjectStream(request) {
       liveCheckpointTimer = setInterval(() => {
         if (shouldStop() || !tasks.length) return
         try {
-          saveCheckpoint(snapshot('executing'))
+          saveCheckpoint(snapshot(livePhaseNow()))
         } catch {
           /* checkpoint write failures must not stop the run */
         }
@@ -1544,29 +2118,29 @@ export async function runProjectStream(request) {
       return
     }
 
-    // ===== 流水线执行：每个任务 等依赖执行完成 → 执行/容错 → 立即验收 → 立即返工 =====
+    // ===== 流水线执行：每个任务 等依赖验收结束 → 执行/容错 → 立即验收 → 立即返工 =====
     const seatsById = new Map(seats.map((seat) => [seat.id, seat]))
     const workerSeats = workers.slice()
 
     wakeWaiters = () => {
-      for (const [id, waiters] of executedWaiters) {
-        executedWaiters.delete(id)
+      for (const [id, waiters] of reviewWaiters) {
+        reviewWaiters.delete(id)
         for (const resolve of waiters) resolve()
       }
     }
-    const waitForExecuted = (taskId) => new Promise((resolve) => {
-      if (executedTasks.has(taskId) || shouldStop()) return resolve()
-      let waiters = executedWaiters.get(taskId)
+    const waitForReview = (taskId) => new Promise((resolve) => {
+      if (reviewedTasks.has(taskId) || shouldStop()) return resolve()
+      let waiters = reviewWaiters.get(taskId)
       if (!waiters) {
         waiters = new Set()
-        executedWaiters.set(taskId, waiters)
+        reviewWaiters.set(taskId, waiters)
       }
       waiters.add(resolve)
     })
-    const notifyExecuted = (taskId) => {
-      const waiters = executedWaiters.get(taskId)
+    const notifyReviewed = (taskId) => {
+      const waiters = reviewWaiters.get(taskId)
       if (!waiters) return
-      executedWaiters.delete(taskId)
+      reviewWaiters.delete(taskId)
       for (const resolve of waiters) resolve()
     }
 
@@ -1593,12 +2167,9 @@ export async function runProjectStream(request) {
       while (executionQueue.length) executionQueue.shift()(null)
     }, { once: true })
 
-    // 验收互斥：同一时刻只允许一个 verifyWithLead 调用；worker 执行不受影响。
-    const withVerifyLock = (fn) => {
-      const run = verifyTail.then(() => fn(), () => fn())
-      verifyTail = run.then(() => {}, () => {})
-      return run
-    }
+    const review = reviewHarness(harness)
+    const reviews = createReviewQueue(review, runAbort.signal)
+    const prerequisites = new Set(tasks.flatMap(task => task.dependsOn))
 
     // worker 忙碌标记：执行阶段视为忙；验收/等待依赖不算忙。
     const holdWorker = (workerId) => {
@@ -1709,12 +2280,14 @@ export async function runProjectStream(request) {
           }
           setHold(worker.id)
           startedTasks.add(task.id)
+          task.verdict = null
           task.attempts = (Number(task.attempts) || 0) + 1
           let result = null
           try {
             const workerCard = withSkills(cards[worker.id], pickSkills(`${task.title}\n${task.brief}`, { max: 1 }))
             result = await runTask(worker, workerCard, task, {
-              question,
+              question: confirmedQuestion,
+              images,
               memories: memoriesText ? request.memories : null,
               fetchImpl: request.fetchImpl,
               timeoutMs: request.timeoutMs,
@@ -1723,14 +2296,25 @@ export async function runProjectStream(request) {
               workspace,
               signal: runAbort.signal,
               handoffNote,
+              guidance: takeGuidanceNow(),
+              sharedMemory: workerMemoryBlock(sharedMemoryInput(), task),
+              previous: resultsByTask.get(task.id),
+              dependencies: dependencyClosure(tasks, task).map((source) => {
+                const id = source.id
+                const note = source?.verdict?.pass === false
+                  ? `（未通过验收：${clip(source.verdict.feedback || '未说明原因', 300)}；请核实）`
+                  : ''
+                return `[${id}] ${source?.title || ''}${note}\n${clip(resultsByTask.get(id)?.text, PROJECT_CONTEXT.maxWorkerChars)}`
+              }),
             })
           } finally {
             release()
           }
           handoffNote = ''
           task.handoffNote = ''
-          // 成功：记录结果；下游依赖在 runFlow 里立即放行（不等验收）。
+          // 成功：记录结果；依赖方在 runFlow 中等待验收/返工后的结果。
           if (result && result.ok === true) {
+            task.reworking = false
             resultsByTask.set(task.id, result)
             return result
           }
@@ -1757,6 +2341,9 @@ export async function runProjectStream(request) {
               label: worker.label,
               model: worker.model || '',
               taskId: task.id,
+              taskTitle: task.title || '',
+              attempt: Number(task.attempts) || 0,
+              phase: 'task',
               error: workerFailure.error,
               errorKind: workerFailure.errorKind,
               failedMembers: failedMembers.slice(),
@@ -1773,51 +2360,137 @@ export async function runProjectStream(request) {
       }
     }
 
-    /** 单个任务的验收 + 返工循环（验收调用串行；返工立即执行）。 */
+    /** 每个任务各自验收；只重试因并发返回 429 且尚未执行工具的初验。 */
     const verifyTask = async (task) => {
+      const trackVerifyContext = (result) => {
+        const context = result && result.context
+        if (context && Number(context.total) > Number(verifyContext && verifyContext.total || 0)) {
+          verifyContext = context
+        }
+      }
+      // 0.2.27: keep the pre-rework output/verdict so the incremental verifier
+      // can diff failed points and changed evidence instead of only seeing the
+      // new output with no "before" snapshot.
+      let priorAttempt = null
       while (!shouldStop()) {
         const round = (Number(task.verifyRound) || 0) + 1
-        const verifyOnce = (withTools, announce) => withVerifyLock(async () => {
-          if (shouldStop()) return null
-          task.verifyRound = round
-          task.verifying = true
-          if (announce) emit({ type: 'verify-start', round, taskId: task.id })
-          const verification = await verifyWithLead(lead, withSkills(cards[lead.id], []), {
-            question,
-            tasks: [task],
-            results: [resultsByTask.get(task.id)],
-            fetchImpl: request.fetchImpl,
-            timeoutMs: request.timeoutMs,
-            harness: withTools ? harness : null,
-            emit,
-            workspace,
-            signal: runAbort.signal,
-          })
-          task.verifying = false
-          return verification
-        })
-        let verification = await verifyOnce(true, true)
-        // 主管验收时若模型把工具调用以 DSML 文本返回（协议不支持结构化
-        // tool_calls），自动去掉 Harness 工具再验一次，避免整轮因此中止。
-        if (verification && verification.ok !== true
-          && verification.errorKind === 'protocol'
-          && harness && !shouldStop()) {
-          if (verification.usage) verifyUsage.push(verification.usage)
-          verification = await verifyOnce(false, false)
+        const verifyOnce = async ({ correction = false, limited = false } = {}) => {
+          const exclusive = round > 1 || correction || limited
+          const slot = await reviews.acquire(exclusive, prerequisites.has(task.id))
+          if (!slot) return null
+          try {
+            if (shouldStop()) return null
+            task.verifyRound = round
+            task.verifying = true
+            if (!correction && !limited) emit({ type: 'verify-start', round, taskId: task.id })
+            // 0.2.20: deterministic layout failures bypass the model verdict and
+            // go straight to rework with concrete OOXML issues. A corrected
+            // file (or a non-PPT task) goes through normal verification.
+            const taskPreflights = (() => {
+              const current = resultsByTask.get(task.id)
+              if (current && Array.isArray(current.preflights)) return current.preflights
+              return Array.isArray(task.preflights) ? task.preflights : []
+            })()
+            const hardPreflightIssue = (report) => Boolean(report && report.ok === false
+              && Array.isArray(report.issues)
+              && report.issues.some((issue) => issue && issue.code !== 'pptx-unreadable' && issue.code !== 'preflight-incomplete'))
+            const failedPreflights = !correction
+              ? taskPreflights.filter(hardPreflightIssue)
+              : []
+            if (failedPreflights.length) {
+              const detail = failedPreflights
+                .map((report) => formatPptxPreflight(report, { maxChars: 900, file: report.file }))
+                .join('\n')
+              return {
+                ok: true,
+                verdicts: [{
+                  taskId: task.id,
+                  pass: false,
+                  feedback: clip(`PPT 版式确定性预检未通过：\n${detail}`, 1180),
+                }],
+                usage: null,
+                context: null,
+                preflight: true,
+              }
+            }
+            const priorVerdict = priorAttempt && priorAttempt.verdict && priorAttempt.verdict.pass === false
+              ? priorAttempt.verdict
+              : null
+            const previousVerdict = priorVerdict
+              || (task.verdict && task.verdict.pass === false ? task.verdict : null)
+            const incrementalVerifyHint = buildIncrementalVerifyHint({
+              task,
+              previousVerdict,
+              feedback: task.feedback,
+              previous: priorAttempt && priorAttempt.result ? priorAttempt.result : null,
+              current: resultsByTask.get(task.id),
+              attempt: task.attempts,
+            })
+            const result = await verifyWithLead(lead, withSkills(cards[lead.id], []), {
+              question: confirmedQuestion,
+              images,
+              tasks: [task],
+              results: [resultsByTask.get(task.id)],
+              dependencyLines: dependencyClosure(tasks, task).map((source) => {
+                const id = source.id
+                const title = source && source.title ? `「${source.title}」` : ''
+                if (source && source.verdict && source.verdict.pass === false) {
+                  return `${id}${title}：未通过验收 — ${clip(source.verdict.feedback || '未说明原因', 300)}`
+                }
+                if (source && source.verdict && source.verdict.pass === true) return `${id}${title}：已通过验收`
+                return `${id}${title}：尚未验收`
+              }),
+              fetchImpl: request.fetchImpl,
+              timeoutMs: request.timeoutMs,
+              correction,
+              harness: correction ? null : taskHarness(review, task),
+              emit,
+              workspace,
+              signal: runAbort.signal,
+              guidance: takeGuidanceNow(),
+              sharedMemory: verifierMemoryBlock(sharedMemoryInput(), task),
+              incrementalVerifyHint,
+            })
+            if (!shouldStop() && !result.ok) {
+              if (result.httpStatus === 429 && slot.overlapped && !result.toolCalls && !exclusive) {
+                reviews.serialize()
+                result.retryAlone = true
+              } else if (!correction && (result.errorKind === 'invalid_verdict'
+                || result.errorKind === 'empty' || (result.errorKind === 'protocol' && review))) {
+                result.correct = true
+              } else {
+                // Abort queued reviews before freeing this slot.
+                recordFatalFailure(result, 'verify', lead, task)
+              }
+            }
+            return result
+          } finally {
+            task.verifying = false
+            slot.release()
+          }
+        }
+        let verification = await verifyOnce()
+        trackVerifyContext(verification)
+        if (verification?.retryAlone) {
+          verification = await verifyOnce({ limited: true })
+          trackVerifyContext(verification)
+        }
+        // Let the lead correct an invalid verdict once, without tools.
+        if (!shouldStop() && verification?.correct) {
+          const priorUsage = verification.usage
+          verification = await verifyOnce({ correction: true })
+          trackVerifyContext(verification)
+          if (verification) verification.usage = mergeUsage(priorUsage, verification.usage)
+          else if (priorUsage) verifyUsage.push(priorUsage)
         }
         if (!verification) return
         verifyRounds += 1
         if (verification.usage) verifyUsage.push(verification.usage)
-        if (!verification.ok) {
-          if (stopped || verification.aborted === true) return
-          recordFatalFailure(verification, 'verify', lead)
-          return
-        }
-        const parsed = (verification.verdicts && verification.verdicts[0])
-          || { taskId: task.id, pass: true, feedback: '' }
+        if (!verification.ok || shouldStop()) return
+        const [parsed] = verification.verdicts
         task.verdict = {
           taskId: task.id,
-          pass: parsed.pass !== false,
+          pass: parsed.pass === true,
           feedback: clip(parsed.feedback || '', 1200),
         }
         emit({
@@ -1827,29 +2500,34 @@ export async function runProjectStream(request) {
           taskId: task.id,
           round,
         })
-        saveCheckpoint(snapshot('verifying'))
+        saveCheckpoint(snapshot(livePhaseNow()))
         if (task.verdict.pass) return
         task.reworks = Number(task.reworks) || 0
         if (task.reworks >= PROJECT_LIMITS.maxReworks) return
+        task.reworking = true
         task.reworks += 1
         reworks += 1
         task.feedback = task.verdict.feedback || '按验收标准重做。'
         emit({ type: 'task-rework', taskId: task.id, feedback: task.feedback, round: task.reworks })
-        saveCheckpoint(snapshot('executing'))
+        saveCheckpoint(snapshot(livePhaseNow()))
         // 立即返工（失败同样走改派/主管接管容错），通过后马上重新验收。
+        priorAttempt = {
+          verdict: task.verdict ? { ...task.verdict } : null,
+          result: resultsByTask.get(task.id) || null,
+        }
         const reworked = await executeTask(task)
         if (!reworked || shouldStop()) return
       }
     }
 
-    /** 任务 flow：等依赖执行完成 → 执行 → 立即验收/返工。 */
+    /** 任务 flow：等依赖验收结束 → 执行 → 立即验收/返工。 */
     const runFlow = async (task) => {
       try {
         for (const depId of task.dependsOn || []) {
-          while (!executedTasks.has(depId) && !shouldStop()) {
-            await waitForExecuted(depId)
+          while (!reviewedTasks.has(depId) && !shouldStop()) {
+            await waitForReview(depId)
           }
-          if (shouldStop() || !executedTasks.has(depId)) return
+          if (shouldStop() || !reviewedTasks.has(depId)) return
         }
         if (shouldStop()) return
         // 断点续跑里已有成功结果的任务跳过执行，直接进入验收。
@@ -1857,9 +2535,12 @@ export async function runProjectStream(request) {
           const result = await executeTask(task)
           if (!result || shouldStop()) return
           executedTasks.add(task.id)
-          notifyExecuted(task.id)
         }
-        await verifyTask(task)
+        if (task.verdict?.pass !== true) await verifyTask(task)
+        if (!shouldStop()) {
+          reviewedTasks.add(task.id)
+          notifyReviewed(task.id)
+        }
       } catch (error) {
         if (!shouldStop()) {
           const worker = seatsById.get(task.workerId) || lead
@@ -1888,8 +2569,10 @@ export async function runProjectStream(request) {
     }
 
     // ===== 全部任务验收/返工结束后，才由主管汇总裁决 =====
+    synthesisStarted = true
     finalResult = await synthesize(lead, withSkills(cards[lead.id], []), {
-      question,
+      question: confirmedQuestion,
+      images,
       tasks,
       results: tasks.map((task) => resultsByTask.get(task.id)),
       memories: memoriesText ? request.memories : null,
@@ -1898,6 +2581,8 @@ export async function runProjectStream(request) {
       emit,
       workspace,
       signal: runAbort.signal,
+      guidance: takeGuidanceNow(),
+      sharedMemory: synthesisMemoryBlock(sharedMemoryInput()),
     })
     if (stopped || (finalResult && finalResult.aborted === true)) {
       finishStopped()

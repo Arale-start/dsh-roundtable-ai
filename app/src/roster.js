@@ -240,11 +240,16 @@ export function updateProvider(roster, id, patch) {
   const checked = validateProviderFields(merged)
   if (!checked.ok) return { ok: false, error: checked.error, roster }
 
+  const changed = canonicalEndpoint(current.endpoint) !== checked.value.endpoint
+  if (changed && current.key && patch.key === undefined) {
+    return { ok: false, error: '接口已改变，请重新填写 API Key 或明确清除旧 Key', roster }
+  }
+  const modelCapacities = changed ? {} : current.modelCapacities
   const key = patch.key === undefined ? current.key : String(patch.key).trim()
   // 容量不接收手动值：按「/models 元数据 > 名称表 > 默认」自动解析。
-  const capacities = resolveCapacity(checked.value.model, current.modelCapacities)
+  const capacities = resolveCapacity(checked.value.model, modelCapacities)
   const next = roster.slice()
-  next[index] = { ...current, ...checked.value, key, ...capacities }
+  next[index] = { ...current, ...checked.value, key, modelCapacities, ...capacities }
   return { ok: true, roster: next, provider: next[index] }
 }
 

@@ -1026,12 +1026,11 @@ describe('dev server', () => {
     assert.ok(data.skills.every((skill) => !('instructions' in skill)))
   })
 
-  it('allows local native-panel origins and rejects remote origins', async () => {
+  it('requires same origin on direct loopback requests', async () => {
     const local = await fetch(`${base}/api/status`, {
-      headers: { origin: 'http://127.0.0.1:50217' },
+      headers: { origin: base },
     })
-    assert.equal(local.headers.get('access-control-allow-origin'), 'http://127.0.0.1:50217')
-    assert.match(local.headers.get('vary') || '', /Origin/i)
+    assert.equal(local.status, 200)
     const preflight = await fetch(`${base}/api/status`, {
       method: 'OPTIONS',
       headers: {
@@ -1040,10 +1039,11 @@ describe('dev server', () => {
         'access-control-request-headers': 'content-type',
       },
     })
-    assert.equal(preflight.status, 204)
+    assert.equal(preflight.status, 403)
     const remote = await fetch(`${base}/api/status`, {
       headers: { origin: 'https://example.com' },
     })
+    assert.equal(remote.status, 403)
     assert.equal(remote.headers.get('access-control-allow-origin'), null)
   })
 

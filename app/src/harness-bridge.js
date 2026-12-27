@@ -1,7 +1,7 @@
 // Helpers for the DSH Host "harness bridge": a per-run, locally hosted tool
 // executor supplied by the roundtable plugin. The external app receives only
 // loopback configuration (validated here); provider credentials and the bridge
-// token never go to browser code or the provider.
+// token never go to the provider. The panel passes its ephemeral bridge token.
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
 const MAX_TOOL_TEXT = 12_000
@@ -63,7 +63,7 @@ export function normalizeHarnessBridge(raw) {
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
   if (!LOOPBACK_HOSTS.has(url.hostname)) return null
-  if (url.username || url.password) return null
+  if (url.username || url.password || url.pathname !== '/roundtable-ai/harness-bridge' || url.search || url.hash) return null
 
   return {
     url: url.toString(),
@@ -82,67 +82,98 @@ export function normalizeHarnessBridge(raw) {
  * @param {{url: string, token: string, maxCalls: number}} bridge
  * @param {typeof fetch} fetchImpl
  */
-export function createHarnessToolExecutor(bridge, fetchImpl = globalThis.fetch) {
+export function createHarnessToolExecutor(bridge, fetchImpl = globalThis.fetch, requestSignal, executeHarnessCalls) {
   let used = 0
-  return async function executeHarnessTool(call) {
-    if (used >= bridge.maxCalls) {
-      return {
-        isError: true,
-        text: `本轮 Harness 工具调用安全上限（${bridge.maxCalls} 次）已用完；这不是模型账户额度。`,
-      }
-    }
-    used += 1
-    const id = call && typeof call.id === 'string' && call.id ? call.id : `call_${used}`
-    const name = call && typeof call.name === 'string' ? call.name : ''
-    const args = call && typeof call.arguments === 'string' ? call.arguments : '{}'
+  const failure = text => ({ isError: true, text: shortText(text) })
+
+  async function dispatch(calls, signal) {
+    // The injected function is private to this app instance. A descriptor from
+    // the browser can neither replace it nor choose an alternate transport.
+    if (executeHarnessCalls) return executeHarnessCalls(bridge.token, calls, signal)
+    const response = await fetchImpl(bridge.url, {
+      method: 'POST',
+      redirect: 'error',
+      signal,
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${bridge.token}`,
+      },
+      body: JSON.stringify({ calls }),
+    })
+    const raw = await response.text()
+    let data = null
     try {
-      const response = await fetchImpl(bridge.url, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${bridge.token}`,
-        },
-        body: JSON.stringify({ calls: [{ id, name, arguments: args }] }),
-      })
-      const raw = await response.text()
-      let data = null
-      try {
-        data = raw ? JSON.parse(raw) : null
-      } catch {
-        data = null
+      data = raw ? JSON.parse(raw) : null
+    } catch {
+      /* handle malformed responses as an explicit failure */
+    }
+    if (!response.ok) {
+      return { ok: false, error: data?.error || raw || `Harness bridge 返回 HTTP ${response.status}` }
+    }
+    return data
+  }
+
+  async function batch(calls, { signal } = {}) {
+    if (requestSignal?.aborted || signal?.aborted) return calls.map(() => failure('本轮已停止'))
+    const outputs = new Array(calls.length)
+    const pending = []
+    const ids = new Set()
+    for (const [index, call] of calls.entries()) {
+      if (used >= bridge.maxCalls) {
+        outputs[index] = failure(`本轮 Harness 工具调用安全上限（${bridge.maxCalls} 次）已用完；这不是模型账户额度。`)
+        continue
       }
-      if (!response.ok) {
-        return {
-          isError: true,
-          text: shortText((data && data.error) || raw || `Harness bridge 返回 HTTP ${response.status}`),
+      used += 1
+      let id = typeof call?.id === 'string' && call.id ? call.id : `call_${used}`
+      while (ids.has(id)) id += '_'
+      ids.add(id)
+      pending.push({
+        id,
+        name: typeof call?.name === 'string' ? call.name : '',
+        arguments: typeof call?.arguments === 'string' ? call.arguments : '{}',
+      })
+    }
+    if (!pending.length) return outputs
+    try {
+      const combined = AbortSignal.any([requestSignal, signal, AbortSignal.timeout(300_000)].filter(Boolean))
+      const data = await dispatch(pending, combined)
+      const results = new Map()
+      if (Array.isArray(data?.results)) {
+        for (const entry of data.results) if (entry) results.set(entry.callId, entry)
+      }
+      for (const [index, call] of pending.entries()) {
+        const entry = results.get(call.id)
+        if (data?.ok === false || !entry) {
+          outputs[index] = failure(data?.error || 'Harness bridge 没有返回这次工具调用的结果。')
+          continue
+        }
+        outputs[index] = {
+          isError: entry.isError === true,
+          text: shortText(entry.text || (entry.isError ? '工具调用失败' : '（工具没有返回文本）')),
         }
       }
-      const entry = Array.isArray(data && data.results)
-        ? data.results.find((item) => item && item.callId === id)
-        : null
-      if (!entry) {
-        return { isError: true, text: 'Harness bridge 没有返回这次工具调用的结果。' }
-      }
-      return {
-        isError: entry.isError === true,
-        text: shortText(entry.text || (entry.isError ? '工具调用失败' : '（工具没有返回文本）')),
-      }
     } catch (error) {
-      return {
-        isError: true,
-        text: `Harness bridge 调用失败：${String((error && error.message) || error)}`,
+      for (let i = 0; i < pending.length; i++) {
+        outputs[i] = failure(`Harness bridge 调用失败：${String(error?.message || error)}`)
       }
     }
+    return outputs
   }
+
+  async function executeHarnessTool(call, options) {
+    return (await batch([call], options))[0]
+  }
+  executeHarnessTool.batch = batch
+  return executeHarnessTool
 }
 
-/** @param {unknown} raw @param {typeof fetch} [fetchImpl] */
-export function prepareHarness(raw, fetchImpl = globalThis.fetch) {
+/** @param {unknown} raw @param {typeof fetch} [fetchImpl] @param {AbortSignal} [requestSignal] @param {Function} [executeHarnessCalls] */
+export function prepareHarness(raw, fetchImpl = globalThis.fetch, requestSignal, executeHarnessCalls) {
   const bridge = normalizeHarnessBridge(raw)
   if (!bridge) return null
   return {
     tools: bridge.tools,
-    toolExecutor: createHarnessToolExecutor(bridge, fetchImpl),
+    toolExecutor: createHarnessToolExecutor(bridge, fetchImpl, requestSignal, executeHarnessCalls),
     maxToolRounds: bridge.maxToolRounds,
     maxCalls: bridge.maxCalls,
   }

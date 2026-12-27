@@ -5,6 +5,9 @@ import {
   PROJECT_LIMITS,
   TASK_FORMATS,
   assignTasks,
+  buildAbortReport,
+  dependencyClosure,
+  extractJsonStringField,
   historyText,
   normalizeCards,
   parsePlan,
@@ -43,6 +46,24 @@ function sseChunks(pieces, usage) {
       controller.close()
     },
   }), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+}
+
+function sseToolCall(name, args, usage, id = 'call_1') {
+  return new Response(new ReadableStream({
+    start(controller) {
+      const encoder = new TextEncoder()
+      const call = { index: 0, id, type: 'function', function: { name, arguments: args } }
+      controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [call] } }] })}\n\n`))
+      if (usage) controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [], usage })}\n\n`))
+      controller.enqueue(encoder.encode('data: [DONE]\n\n'))
+      controller.close()
+    },
+  }), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+}
+
+function approvedTask(body) {
+  const taskId = body.messages[1].content.match(/^### (t\d+) /m)[1]
+  return JSON.stringify({ verdicts: [{ taskId, pass: true }] })
 }
 
 const PLAN_JSON = '{"tasks":[{"title":"拆解","brief":"拆一下"},{"title":"补充","brief":"补一下"}]}'
@@ -87,7 +108,7 @@ function projectFetch(planContent = PLAN_JSON) {
     }
     if (system.includes('验收裁决')) {
       return new Response(JSON.stringify({
-        choices: [{ message: { content: JSON.stringify({ verdicts: [] }) } }],
+        choices: [{ message: { content: approvedTask(body) } }],
         usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
       }), { status: 200, headers: { 'content-type': 'application/json' } })
     }
@@ -117,16 +138,12 @@ describe('project mode', () => {
     assert.deepEqual(parsePlan('{"tasks":[{"title":"只有标题"}]}'), [{ title: '只有标题', brief: '只有标题', acceptance: '', deliverable: 'text', dependsOnRaw: [] }])
   })
 
-  it('parses verdicts and falls back to pass-all when unreadable', () => {
+  it('returns only explicit verdicts for recognized task IDs', () => {
     const tasks = [{ id: 't1' }, { id: 't2' }]
     assert.deepEqual(parseVerdicts('{"verdicts":[{"taskId":"t1","pass":false,"feedback":"重做"}]}', tasks), [
       { taskId: 't1', pass: false, feedback: '重做' },
-      { taskId: 't2', pass: true, feedback: '' },
     ])
-    assert.deepEqual(parseVerdicts('not json', tasks), [
-      { taskId: 't1', pass: true, feedback: '' },
-      { taskId: 't2', pass: true, feedback: '' },
-    ])
+    assert.deepEqual(parseVerdicts('not json', tasks), [])
     assert.equal(parseVerdicts(null, []).length, 0)
   })
 
@@ -244,7 +261,7 @@ describe('project mode', () => {
         return sseResponse('你好', { prompt_tokens: 20, completion_tokens: 4, total_tokens: 24 })
       }
       return new Response(JSON.stringify({
-        choices: [{ message: { content: JSON.stringify({ verdicts: [] }) } }],
+        choices: [{ message: { content: approvedTask(body) } }],
         usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
       }), { status: 200, headers: { 'content-type': 'application/json' } })
     }
@@ -279,7 +296,7 @@ describe('project mode', () => {
         return sseResponse('你好', { prompt_tokens: 20, completion_tokens: 4, total_tokens: 24 })
       }
       return new Response(JSON.stringify({
-        choices: [{ message: { content: JSON.stringify({ verdicts: [] }) } }],
+        choices: [{ message: { content: approvedTask(body) } }],
         usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
       }), { status: 200, headers: { 'content-type': 'application/json' } })
     }
@@ -515,6 +532,53 @@ describe('project mode', () => {
     )
   })
 
+  it('streams a direct answer from the plan JSON as it arrives, without duplicates or waiting for closing braces', async () => {
+    const answer = '第一行\n第二行 "引号" \\ 反斜杠 😀'
+    const raw = JSON.stringify({ mode: 'direct', answer }).replace('😀', '\\uD83D\\uDE00')
+    assert.match(raw, /\\n/) // newline escape
+    assert.match(raw, /\\"/) // quote escape
+    assert.match(raw, /\\uD83D/) // surrogate escape
+    // Deliberately split inside escapes: `\n`, `\"`, `\\` and `\uD83D\uDE00`.
+    const pieces = []
+    for (let i = 0; i < raw.length; i += 5) pieces.push(raw.slice(i, i + 5))
+    assert.ok(pieces.length > 5)
+    const events = []
+    await runProjectStream({
+      question: '你好',
+      roster: [seat('a'), seat('b')],
+      targets: ['a', 'b'],
+      leadId: 'a',
+      fetchImpl: async () => sseChunks(pieces, { prompt_tokens: 8, completion_tokens: 4, total_tokens: 12 }),
+      emit: (event) => events.push(event),
+    })
+    const deltas = events.filter((event) => event.type === 'project-direct-delta')
+    assert.ok(deltas.length > 1, 'answer must arrive in multiple increments')
+    assert.equal(deltas.map((event) => event.text).join(''), answer)
+    assert.equal(events.filter((event) => event.type === 'plan-delta').map((event) => event.text).join(''), raw)
+    const direct = events.find((event) => event.type === 'project-direct')
+    assert.equal(direct.text, answer)
+    assert.equal(direct.ok, true)
+    assert.ok(events.indexOf(deltas[deltas.length - 1]) < events.indexOf(direct))
+    assert.equal(events.filter((event) => event.type === 'project-direct').length, 1)
+    assert.equal(events.filter((event) => event.type === 'task-start').length, 0)
+    assert.equal(events[events.length - 1].type, 'all-done')
+  })
+
+  it('extracts a partial JSON string field across incomplete escapes', () => {
+    const raw = '{"mode":"direct","answer":"你好\\n「新标题」\\uD83D\\uDE00 \\"引号\\" \\\\"}'
+    const full = extractJsonStringField(raw, 'answer')
+    assert.deepEqual(full, { found: true, complete: true, text: '你好\n「新标题」😀 "引号" \\' })
+    for (let cut = 1; cut <= raw.length; cut += 1) {
+      const partial = extractJsonStringField(raw.slice(0, cut), 'answer')
+      assert.ok(partial.text.length <= full.text.length + 1)
+      // A partial decode may stop before an incomplete escape/character, but
+      // never changes already-decoded characters or invents trailing garbage.
+      assert.ok(full.text.startsWith(partial.text), `cut ${cut} must be a prefix`)
+    }
+    assert.deepEqual(extractJsonStringField('{"mode":"direct","answer":"abc', 'answer'), { found: true, complete: false, text: 'abc' })
+    assert.equal(extractJsonStringField('{"mode":"tasks","tasks":[]}', 'answer').found, false)
+  })
+
   it('falls back to a direct answer when the lead plan is unreadable', async () => {
     const events = []
     await runProjectStream({
@@ -605,9 +669,15 @@ describe('project mode', () => {
       workerId: memberFailures[0].workerId,
       label: memberFailures[0].label,
       taskId: memberFailures[0].taskId,
+      taskTitle: memberFailures[0].taskTitle,
+      attempt: memberFailures[0].attempt,
+      phase: memberFailures[0].phase,
       errorKind: memberFailures[0].errorKind,
       failedMembers: memberFailures[0].failedMembers,
-    }, { workerId: 'b', label: 'B', taskId: 't1', errorKind: 'http', failedMembers: ['b'] })
+    }, {
+      workerId: 'b', label: 'B', taskId: 't1', taskTitle: '写结论', attempt: 1, phase: 'task',
+      errorKind: 'http', failedMembers: ['b'],
+    })
 
     const reassigns = events.filter((event) => event.type === 'task-reassign')
     assert.equal(reassigns.length, 1)
@@ -1186,8 +1256,23 @@ describe('project mode', () => {
       targets: ['a', 'b'],
       leadId: 'a',
       resume: {
-        tasks: [task('t1', { format: 'pptx' }), task('t2', { format: 'xlsx', deliverable: 'file' })],
-        results: { t1: { ok: true, text: '上次已完成', ms: 7, usage: null } },
+        tasks: [
+          task('t1', {
+            format: 'pptx',
+            usage: { input: 456, output: 10, total: 466, cacheRead: 0 },
+            context: { total: 500, system: 10, tools: 0, conversation: 490 },
+          }),
+          task('t2', { format: 'xlsx', deliverable: 'file' }),
+        ],
+        results: {
+          t1: {
+            ok: true,
+            text: '上次已完成',
+            ms: 7,
+            usage: { input: 456, output: 10, total: 466, cacheRead: 0 },
+            context: { total: 150, system: 10, tools: 0, conversation: 140 },
+          },
+        },
       },
       onCheckpoint: (snapshot) => checkpoints.push(snapshot),
       fetchImpl,
@@ -1204,8 +1289,15 @@ describe('project mode', () => {
     // format 通过 checkpoint / resume / project-plan 一路保留。
     assert.equal(plan.tasks.find((item) => item.id === 't1').format, 'pptx')
     assert.equal(plan.tasks.find((item) => item.id === 't2').format, 'xlsx')
+    // The task snapshot holds the peak (500); the saved result holds the last
+    // hop (150). Resume must not overwrite the peak with the smaller last hop.
+    assert.equal(plan.tasks.find((item) => item.id === 't1').context.total, 500)
+    assert.equal(plan.tasks.find((item) => item.id === 't1').usage.input, 456)
     assert.equal(checkpoints[0].tasks.find((item) => item.id === 't1').format, 'pptx')
     assert.equal(checkpoints[0].tasks.find((item) => item.id === 't2').format, 'xlsx')
+    assert.equal(checkpoints[0].tasks.find((item) => item.id === 't1').context.total, 500)
+    assert.equal(checkpoints[0].results.t1.context.total, 150)
+    assert.equal(checkpoints[checkpoints.length - 1].tasks.find((item) => item.id === 't2').context.total, 20)
     assert.equal(checkpoints[checkpoints.length - 1].tasks.find((item) => item.id === 't2').format, 'xlsx')
     // 续跑时待执行的文件任务仍然把格式写进 worker 提示。
     assert.equal(workerUsers.length, 1)
@@ -1245,6 +1337,46 @@ describe('project mode', () => {
     resolveDependencies(cycle)
     assert.deepEqual(cycle[0].dependsOn, [])
     assert.deepEqual(cycle[1].dependsOn, [])
+  })
+
+  it('resolves transitive dependencies so downstream work sees ancestor failures', () => {
+    const tasks = [
+      { id: 't1', dependsOn: [] },
+      { id: 't2', dependsOn: ['t1'] },
+      { id: 't3', dependsOn: ['t2'] },
+      { id: 't4', dependsOn: ['t3', 't2'] },
+    ]
+    assert.deepEqual(dependencyClosure(tasks, tasks[0]).map((task) => task.id), [])
+    assert.deepEqual(dependencyClosure(tasks, tasks[1]).map((task) => task.id), ['t1'])
+    assert.deepEqual(dependencyClosure(tasks, tasks[2]).map((task) => task.id), ['t1', 't2'])
+    assert.deepEqual(dependencyClosure(tasks, tasks[3]).map((task) => task.id), ['t1', 't2', 't3'])
+  })
+
+  it('counts failed acceptance separately from completed tasks in stop reports', () => {
+    const tasks = [
+      { id: 't1', title: '数据', verdict: { pass: false, feedback: '数据表不合格' } },
+      { id: 't2', title: '报告', verdict: null },
+      { id: 't3', title: '图', verdict: null },
+      { id: 't4', title: '返工', verdict: null, feedback: '上一轮验收未通过' },
+    ]
+    const results = new Map([
+      ['t1', { ok: true, text: '不合格产出' }],
+      ['t2', { ok: false, aborted: true }],
+      ['t3', { ok: true, text: '已执行但尚未验收' }],
+      ['t4', { ok: true, text: '返工后已执行，等待再验收' }],
+    ])
+    const report = buildAbortReport({
+      failure: null,
+      failures: [],
+      failedMembers: [],
+      tasks,
+      resultsByTask: results,
+      usage: 0,
+      stopped: true,
+    })
+    assert.match(report, /0 项完成 \/ 2 项未通过验收 \/ 1 项待验收 \/ 0 项失败 \/ 1 项已中止 \/ 0 项未开始/)
+    assert.match(report, /重新发送消息/)
+    assert.doesNotMatch(report, /从断点续跑/)
   })
 
   it('caps concurrent execution with mapLimit', async () => {
@@ -1309,8 +1441,215 @@ describe('project mode', () => {
     const t2Verify = verifyUsers.find((user) => user.includes('### t2 出报告'))
     assert.ok(t2Verify)
     assert.match(t2Verify, /交付要求：文件 · 格式 Word（docx）（必须按此格式交付）/)
+    assert.match(t2Verify, /上游依赖状态/)
+    assert.match(t2Verify, /t1「写结论」：已通过验收/)
     assert.doesNotMatch(t2Verify, /### t1/)
     assert.ok(workerBodies.filter((body) => body.system.includes('执行成员（worker）')).every((body) => body.system.includes('自检')))
+  })
+
+  it('tells a downstream verifier when an upstream dependency failed', async () => {
+    const events = []
+    const verifyUsers = []
+    const plan = '{"tasks":[{"title":"数据","brief":"做数据","acceptance":"ok","deliverable":"text"},{"title":"报告","brief":"根据数据写","acceptance":"ok","deliverable":"text","dependsOn":["t1"]}]}'
+    const fetchImpl = async (url, init) => {
+      const body = JSON.parse(init.body)
+      const system = String(body.messages?.[0]?.content || '')
+      if (body.stream && system.includes('supervisor')) {
+        return sseResponse(plan, { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 })
+      }
+      if (!body.stream && system.includes('验收裁决')) {
+        const user = String(body.messages?.[1]?.content || '')
+        const taskId = (user.match(/^### (t\d+) /m) || [])[1] || ''
+        verifyUsers.push({ taskId, user })
+        if (taskId === 't1') {
+          return jsonResponse(JSON.stringify({ verdicts: [{ taskId: 't1', pass: false, feedback: '数据表不合格' }] }))
+        }
+        return jsonResponse(JSON.stringify({ verdicts: [{ taskId: taskId || 't2', pass: true, feedback: '' }] }))
+      }
+      return sseResponse('完成', { prompt_tokens: 20, completion_tokens: 4, total_tokens: 24 })
+    }
+    await runProjectStream({
+      question: '做个报告',
+      roster: [seat('a'), seat('b')],
+      targets: ['a', 'b'],
+      leadId: 'a',
+      fetchImpl,
+      emit: (event) => events.push(event),
+    })
+    const t2Verify = verifyUsers.find((item) => item.taskId === 't2')
+    assert.ok(t2Verify, 't2 should still be verified after t1 fails')
+    assert.match(t2Verify.user, /上游依赖状态/)
+    assert.match(t2Verify.user, /t1「数据」：未通过验收/)
+    assert.match(t2Verify.user, /数据表不合格/)
+    assert.ok(events.some((event) => event.type === 'verify-done'
+      && event.verdicts?.some((verdict) => verdict.taskId === 't1' && verdict.pass === false)))
+  })
+
+  it('restores failedMembers on resume so a failed member is not assigned again', async () => {
+    const events = []
+    const fetchImpl = async (url, init) => {
+      const body = JSON.parse(init.body)
+      const system = String(body.messages?.[0]?.content || '')
+      if (body.stream && system.includes('汇总裁决阶段')) {
+        return sseResponse('总结', { prompt_tokens: 30, completion_tokens: 5, total_tokens: 35 })
+      }
+      if (!body.stream && system.includes('验收裁决')) {
+        return jsonResponse(JSON.stringify({ verdicts: [{ taskId: 't1', pass: true, feedback: '' }] }))
+      }
+      return sseResponse('完成', { prompt_tokens: 20, completion_tokens: 4, total_tokens: 24 })
+    }
+    await runProjectStream({
+      question: '继续',
+      roster: [seat('a'), seat('b')],
+      targets: ['a', 'b'],
+      leadId: 'a',
+      resume: {
+        tasks: [{
+          id: 't1', title: '任务', brief: 'b', acceptance: 'ok', deliverable: 'text', format: '',
+          dependsOn: [], workerId: 'b', workerLabel: 'B', attempts: 1, reworks: 0, verifyRound: 0,
+          verdict: null, feedback: '',
+        }],
+        results: {},
+        failedMembers: ['b'],
+      },
+      fetchImpl,
+      emit: (event) => events.push(event),
+    })
+    const start = events.find((event) => event.type === 'task-start')
+    assert.equal(start.workerId, 'a', 'a failed resume member must not receive the task again')
+    assert.ok(events.some((event) => event.type === 'task-reassign'
+      && event.fromWorkerId === 'b' && event.actor === 'lead'))
+    assert.ok(events.some((event) => event.type === 'all-done'))
+  })
+
+  it('keeps the peak context across tool hops when the finalize request is smaller', async () => {
+    const events = []
+    const checkpoints = []
+    let workerCalls = 0
+    const plan = '{"tasks":[{"title":"查资料","brief":"查资料","acceptance":"ok","deliverable":"text"}]}'
+    const searchTool = {
+      type: 'function',
+      function: {
+        name: 'web_search',
+        description: 'Search the web',
+        parameters: { type: 'object', properties: { query: { type: 'string' } } },
+      },
+    }
+    const fetchImpl = async (url, init) => {
+      const body = JSON.parse(init.body)
+      const system = String(body.messages?.[0]?.content || '')
+      if (body.stream && system.includes('supervisor')) {
+        return sseResponse(plan, { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 })
+      }
+      if (body.stream && system.includes('执行成员（worker）')) {
+        const finalizing = body.messages.some((message) => typeof message.content === 'string'
+          && message.content.includes('【工具调用轮次已用尽】'))
+        if (finalizing) {
+          return sseChunks(['最终回答'], { prompt_tokens: 150, completion_tokens: 10, total_tokens: 160 })
+        }
+        const index = workerCalls
+        workerCalls += 1
+        return sseToolCall('web_search', '{"query":"服装出口"}', {
+          prompt_tokens: 100 + index * 25,
+          completion_tokens: 5,
+          total_tokens: 105 + index * 25,
+        }, `call_${index}`)
+      }
+      if (body.stream && system.includes('汇总裁决阶段')) {
+        return sseResponse('总结', { prompt_tokens: 50, completion_tokens: 5, total_tokens: 55 })
+      }
+      if (!body.stream && system.includes('验收裁决')) {
+        return jsonResponse(JSON.stringify({ verdicts: [{ taskId: 't1', pass: true, feedback: '' }] }))
+      }
+      return jsonResponse(plan)
+    }
+    await runProjectStream({
+      question: '查一下',
+      roster: [seat('a'), seat('b')],
+      targets: ['a', 'b'],
+      leadId: 'a',
+      harness: {
+        tools: [searchTool],
+        toolExecutor: async () => ({ text: '工具结果' }),
+        maxToolRounds: 16,
+      },
+      onCheckpoint: (snapshot) => checkpoints.push(snapshot),
+      fetchImpl,
+      emit: (event) => events.push(event),
+    })
+    const taskContextEvents = events.filter((event) => event.type === 'task-context')
+    assert.equal(taskContextEvents.length, 17)
+    assert.equal(Math.max(...taskContextEvents.map((event) => event.context.total)), 475)
+    assert.equal(taskContextEvents.at(-1).context.total, 150)
+    const taskDone = events.find((event) => event.type === 'task-done')
+    assert.equal(taskDone.result.context.total, 150, 'the final hop is recorded on the result')
+    // Peak wins for the live ring, compaction and the checkpoint.
+    assert.equal(checkpoints.at(-1).tasks[0].context.total, 475)
+    assert.equal(checkpoints.at(-1).results.t1.context.total, 150)
+  })
+
+  it('keeps the peak verify context in checkpoints across verify tool hops', async () => {
+    const events = []
+    const checkpoints = []
+    const readTool = {
+      type: 'function',
+      function: {
+        name: 'read',
+        description: 'Read a file',
+        parameters: { type: 'object', properties: { file_path: { type: 'string' } } },
+      },
+    }
+    const plan = '{"tasks":[{"title":"核对","brief":"核对","acceptance":"ok","deliverable":"text"}]}'
+    const toolCallResponse = () => new Response(JSON.stringify({
+      choices: [{
+        message: {
+          role: 'assistant',
+          content: '',
+          tool_calls: [{ id: 'verify-call', type: 'function', function: { name: 'read', arguments: '{"file_path":"x"}' } }],
+        },
+      }],
+      usage: { prompt_tokens: 100, completion_tokens: 5, total_tokens: 105 },
+    }), { status: 200, headers: { 'content-type': 'application/json' } })
+    const fetchImpl = async (url, init) => {
+      const body = JSON.parse(init.body)
+      const system = String(body.messages?.[0]?.content || '')
+      if (body.stream && system.includes('supervisor')) {
+        return sseResponse(plan, { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 })
+      }
+      if (body.stream && system.includes('执行成员（worker）')) {
+        return sseResponse('完成', { prompt_tokens: 20, completion_tokens: 4, total_tokens: 24 })
+      }
+      if (body.stream && system.includes('汇总裁决阶段')) {
+        return sseResponse('总结', { prompt_tokens: 30, completion_tokens: 5, total_tokens: 35 })
+      }
+      if (!body.stream && system.includes('验收裁决')) {
+        const hasTool = Array.isArray(body.messages) && body.messages.some((message) => message.role === 'tool')
+        if (!hasTool) return toolCallResponse()
+        return jsonResponse(JSON.stringify({ verdicts: [{ taskId: 't1', pass: true, feedback: '' }] }), {
+          prompt_tokens: 20, completion_tokens: 5, total_tokens: 25,
+        })
+      }
+      return jsonResponse(plan)
+    }
+    await runProjectStream({
+      question: '核对一下',
+      roster: [seat('a'), seat('b')],
+      targets: ['a', 'b'],
+      leadId: 'a',
+      harness: {
+        tools: [readTool],
+        toolExecutor: async () => ({ text: '工具结果' }),
+        maxToolRounds: 2,
+      },
+      onCheckpoint: (snapshot) => checkpoints.push(snapshot),
+      fetchImpl,
+      emit: (event) => events.push(event),
+    })
+    assert.deepEqual(
+      events.filter((event) => event.type === 'verify-context').map((event) => event.context.total),
+      [100, 20],
+    )
+    assert.equal(checkpoints.at(-1).verifyContext.total, 100)
   })
 
   it('streams the lead plan as plan-delta and still parses the final plan', async () => {
@@ -1328,7 +1667,7 @@ describe('project mode', () => {
       }
       if (!body.stream && system.includes('验收裁决')) {
         return new Response(JSON.stringify({
-          choices: [{ message: { content: JSON.stringify({ verdicts: [] }) } }],
+          choices: [{ message: { content: approvedTask(body) } }],
           usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
         }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
@@ -1368,7 +1707,7 @@ describe('project mode', () => {
       }
       if (!body.stream && system.includes('验收裁决')) {
         return new Response(JSON.stringify({
-          choices: [{ message: { content: JSON.stringify({ verdicts: [] }) } }],
+          choices: [{ message: { content: approvedTask(body) } }],
           usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
         }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
@@ -1442,6 +1781,7 @@ describe('project mode', () => {
     })
     const deltas = events.filter((event) => event.type === 'project-direct-delta')
     assert.deepEqual(deltas.map((event) => event.text), ['先给', '结论'])
+    assert.ok(events.some((event) => event.type === 'project-direct-context' && event.context.total === 12))
     const direct = events.find((event) => event.type === 'project-direct')
     assert.equal(direct.text, '先给结论')
     assert.equal(direct.ok, true)
@@ -1559,8 +1899,11 @@ describe('project mode', () => {
     }
     const t1ReworkVerify = verifyCalls.filter((call) => call.taskId === 't1')[1]
     assert.match(t1ReworkVerify.user, /上次验收未通过的原因：补齐验收点/)
-    assert.doesNotMatch(verifyCalls.find((call) => call.taskId === 't1').user, /任务乙/)
-    assert.doesNotMatch(verifyCalls.find((call) => call.taskId === 't2').user, /任务甲/)
+    const currentVerifySection = (user) => user.slice(user.indexOf('本次要验收的子任务与产出：'))
+    // The shared project memory may list every task's title, but the actual
+    // per-verdict section must still contain only the task under review.
+    assert.doesNotMatch(currentVerifySection(verifyCalls.find((call) => call.taskId === 't1').user), /任务乙/)
+    assert.doesNotMatch(currentVerifySection(verifyCalls.find((call) => call.taskId === 't2').user), /任务甲/)
 
     // 返工请求带上了验收反馈；t1 执行了两次，t2 执行一次。
     const t1Calls = workerCalls.filter((call) => call.title === '任务甲')
@@ -1758,13 +2101,14 @@ describe('project mode', () => {
     assert.match(systemOf(verifyBody), /不能用 HTML 替代 PPT\/Excel/)
     assert.match(systemOf(verifyBody), /验收标准没有要求的文件、额外报告或可选改进，不得作为 fail 的理由/)
 
-    // 汇总提示：交付物按用户要求格式，但只给短文件名，具体卡片由界面生成。
+    // 汇总提示：交付物按用户要求格式，并保留子目录前缀，具体卡片由界面生成。
     const synthBody = bodies.find((body) => systemOf(body).includes('汇总裁决阶段'))
     assert.ok(synthBody)
     assert.ok(userOf(synthBody).includes(RULE))
     assert.match(userOf(synthBody), /本轮任务的交付格式：t1=pptx/)
     assert.match(userOf(synthBody), /交付格式：PPT（pptx）/)
-    assert.match(userOf(synthBody), /最终答案里只在需要时用短文件名列出最终交付物/)
+    assert.match(userOf(synthBody), /最终答案里用相对路径列出最终交付物/)
+    assert.match(userOf(synthBody), /保留 data\/、output\/ 等子目录前缀/)
   })
 
   it('runs up to maxConcurrency=5 worker tasks while verifying every task', async () => {

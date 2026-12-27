@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
 import {
+  collectDeliverableFiles,
+  collectFileHints,
   collectSessionLinks,
   fileUrlToPath,
   previewKindForName,
@@ -130,6 +132,21 @@ describe('resolveFileTarget', () => {
     assert.equal(resolved.scope, 'session')
     assert.equal(resolved.path, 'data')
   })
+
+  it('resolves a bare final filename through a unique accepted-task path hint', () => {
+    const hints = collectFileHints([
+      '交付 output/服装出口与国内服装市场_2015-2025.pptx',
+      '写入 outline/storyline.md',
+      'a/report.pptx 和 b/report.pptx',
+    ], ROOTS)
+    assert.equal(hints['服装出口与国内服装市场_2015-2025.pptx'], 'output/服装出口与国内服装市场_2015-2025.pptx')
+    assert.equal(hints['storyline.md'], 'outline/storyline.md')
+    assert.equal(hints['report.pptx'], undefined, 'ambiguous basenames must not hint')
+
+    const resolved = resolveFileTarget('服装出口与国内服装市场_2015-2025.pptx', { ...ROOTS, fileHints: hints })
+    assert.equal(resolved.path, 'output/服装出口与国内服装市场_2015-2025.pptx')
+    assert.equal(resolved.hinted, true)
+  })
 })
 
 describe('tokenizeInline', () => {
@@ -207,6 +224,11 @@ describe('tokenizeInline', () => {
   it('finds relative paths with separators', () => {
     const links = linksOf('源码在 src/server.js，文档在 docs/')
     assert.deepEqual(links.map((link) => link.target), ['src/server.js', 'docs/'])
+  })
+
+  it('does not turn prose slashes into POSIX file links', () => {
+    const links = linksOf('无乱码/溢出/重叠要求已按脚本处理；另见 /home/user/report.pdf')
+    assert.deepEqual(links.map((link) => link.target), ['/home/user/report.pdf'])
   })
 
   it('turns backticked paths into clickable code links', () => {
@@ -293,6 +315,67 @@ describe('collectSessionLinks', () => {
     ], ROOTS)
     assert.deepEqual(links.map((link) => link.resolved.path), ['b.html', 'a.html'])
     assert.deepEqual(links.map((link) => link.roundIndex), [1, 0])
+  })
+
+  it('uses hints and ignores paths from failed tasks in the link drawer', () => {
+    const rounds = [{
+      project: {
+        tasks: [
+          { workerLabel: '甲', verdict: { pass: false }, text: 'data/bad.xlsx；包内只有 worksheets.xml 和 workbook.xml' },
+          { workerLabel: '乙', verdict: { pass: true }, text: '已交付 output/服装报告.pptx' },
+        ],
+        final: { text: '已交付《服装报告.pptx》' },
+      },
+    }]
+    const links = collectSessionLinks(rounds, {
+      ...ROOTS,
+      fileHints: { '服装报告.pptx': 'output/服装报告.pptx' },
+    })
+    assert.deepEqual(links.map((link) => link.resolved.path), ['output/服装报告.pptx'])
+  })
+})
+
+describe('collectDeliverableFiles', () => {
+  it('uses worker task paths instead of a bare filename from the lead final answer', () => {
+    const files = collectDeliverableFiles({
+      finalText: '已交付《服装出口与国内服装市场_2015-2025.pptx》，配套文案另存为 Markdown。',
+      taskTexts: [
+        '已写入 outline/storyline.md。',
+        '交付 output/服装出口与国内服装市场_2015-2025.pptx；临时脚本在 build/。',
+      ],
+    }, ROOTS)
+    assert.deepEqual(files.map((file) => file.resolved.path), [
+      'output/服装出口与国内服装市场_2015-2025.pptx',
+      'outline/storyline.md',
+    ])
+    assert.deepEqual(files.map((file) => file.name), [
+      '服装出口与国内服装市场_2015-2025.pptx',
+      'storyline.md',
+    ])
+    assert.equal(files[0].extension, 'pptx')
+  })
+
+  it('keeps an explicit final path and dedupes identical task paths', () => {
+    const files = collectDeliverableFiles({
+      finalText: '下载 [报告](output/report.pptx) 查收。',
+      taskTexts: ['output/report.pptx', '报告 output/report.pptx'],
+    }, ROOTS)
+    assert.deepEqual(files.map((file) => file.resolved.path), ['output/report.pptx'])
+    assert.equal(files[0].key, 'session:output/report.pptx')
+  })
+
+  it('matches task basenames case-insensitively and drops an ambiguous bare final link', () => {
+    const cased = collectDeliverableFiles({
+      finalText: '已交付《报告.PPTX》。',
+      taskTexts: ['output/报告.pptx'],
+    }, ROOTS)
+    assert.deepEqual(cased.map((file) => file.resolved.path), ['output/报告.pptx'])
+
+    const ambiguous = collectDeliverableFiles({
+      finalText: '见 report.pptx。',
+      taskTexts: ['a/report.pptx', 'b/report.pptx'],
+    }, ROOTS)
+    assert.deepEqual(ambiguous.map((file) => file.resolved.path), ['a/report.pptx', 'b/report.pptx'])
   })
 })
 

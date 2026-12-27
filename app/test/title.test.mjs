@@ -208,8 +208,8 @@ describe('pickTitleProvider', () => {
     assert.equal(pickTitleProvider([SEAT_A, SEAT_B], ' seat-a '), SEAT_A)
   })
 
-  it('falls back to the first seat for unknown, empty or non-string targetId', () => {
-    assert.equal(pickTitleProvider([SEAT_A, SEAT_B], 'ghost'), SEAT_A)
+  it('falls back to the first seat only for empty or non-string targetId', () => {
+    assert.equal(pickTitleProvider([SEAT_A, SEAT_B], 'ghost'), null)
     assert.equal(pickTitleProvider([SEAT_A, SEAT_B], ''), SEAT_A)
     assert.equal(pickTitleProvider([SEAT_A, SEAT_B], undefined), SEAT_A)
     assert.equal(pickTitleProvider([SEAT_A, SEAT_B], 123), SEAT_A)
@@ -276,7 +276,7 @@ describe('generateTitle', () => {
     }
   })
 
-  it('uses the seat named by targetId, and falls back to the first seat otherwise', async () => {
+  it('uses the seat named by targetId, and does not redirect an unknown seat', async () => {
     const requests = []
     const fetchImpl = captureFetch(() => chatReply('排查串口丢包原因'), requests)
 
@@ -286,14 +286,12 @@ describe('generateTitle', () => {
     assert.equal(requests[0].body.model, 'model-b')
     assert.equal(requests[0].headers.authorization, 'Bearer sk-bbb-secret-key')
 
-    await generateTitle({ roster: [SEAT_A, SEAT_B], targetId: 'ghost', question: 'q', fetchImpl })
+    const stale = await generateTitle({ roster: [SEAT_A, SEAT_B], targetId: 'ghost', question: 'q', fetchImpl })
+    assert.equal(stale.ok, false)
+    assert.equal(requests.length, 1)
+    await generateTitle({ roster: [SEAT_A, SEAT_B], question: 'q', fetchImpl })
     assert.equal(requests[1].url, SEAT_A.endpoint)
     assert.equal(requests[1].body.model, 'model-a')
-    assert.equal(requests[1].headers.authorization, 'Bearer sk-aaa-secret-key')
-
-    await generateTitle({ roster: [SEAT_A, SEAT_B], question: 'q', fetchImpl })
-    assert.equal(requests[2].url, SEAT_A.endpoint)
-    assert.equal(requests[2].body.model, 'model-a')
   })
 
   it('returns 503 without calling upstream when there are no seats', async () => {
@@ -540,16 +538,13 @@ describe('POST /api/title', () => {
     assert.match(requests[0].body.messages[1].content, /先看波特率与中断优先级/)
   })
 
-  it('falls back to the first seat for an unknown or missing targetId', async () => {
+  it('falls back to the first seat only for a missing targetId', async () => {
     const unknown = await postTitle({ targetId: 'ghost', question: 'q' })
-    assert.equal(unknown.status, 200)
-    assert.deepEqual(await unknown.json(), { ok: true, title: '排查串口丢包原因' })
-    assert.equal(requests[0].url, SEAT_A.endpoint)
-    assert.equal(requests[0].body.model, 'model-a')
-
+    assert.equal(unknown.status, 400)
+    assert.equal(requests.length, 0)
     const omitted = await postTitle({ question: 'q' })
     assert.equal(omitted.status, 200)
-    assert.equal(requests[1].url, SEAT_A.endpoint)
+    assert.equal(requests[0].url, SEAT_A.endpoint)
   })
 
   it('cleans a model reply with quotes and multiple lines over HTTP', async () => {

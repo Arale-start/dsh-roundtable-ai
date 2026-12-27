@@ -221,15 +221,14 @@ export function createHarnessBridge(services) {
   function close(token) {
     const session = sessions.get(token)
     if (!session) return
-    if (session.ownController) session.ownController.abort()
-    if (session.signal && session.onAbort) {
-      session.signal.removeEventListener('abort', session.onAbort)
-    }
     sessions.delete(token)
+    clearTimeout(session.timer)
+    session.parent?.removeEventListener('abort', session.onAbort)
+    session.ownController.abort()
   }
 
   function open({ agent, mode, signal, ttlMs } = {}) {
-    if (!available() || mode === 'off' || !agent) return null
+    if (!available() || mode === 'off' || !agent || signal?.aborted) return null
     if (services.agents.get(agent.id) !== agent) return null
     let allTools
     try {
@@ -241,23 +240,22 @@ export function createHarnessBridge(services) {
     if (!selected.length) return null
     const limits = MODE_LIMITS[mode] || MODE_LIMITS.readonly
     const token = randomBytes(32).toString('hex')
-    const ownController = signal ? null : new AbortController()
-    const effectiveSignal = signal || ownController.signal
+    const ownController = new AbortController()
     const session = {
       agent,
       mode,
-      signal: effectiveSignal,
+      signal: ownController.signal,
+      parent: signal,
       ownController,
       allowed: new Set(selected.map((item) => item.name)),
       calls: 0,
       maxCalls: limits.maxCalls,
       expiresAt: Date.now() + (Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : BRIDGE_TTL_MS),
-      onAbort: null,
+      onAbort: () => close(token),
     }
-    if (typeof effectiveSignal.addEventListener === 'function') {
-      session.onAbort = () => sessions.delete(token)
-      effectiveSignal.addEventListener('abort', session.onAbort, { once: true })
-    }
+    session.timer = setTimeout(session.onAbort, Math.max(0, session.expiresAt - Date.now()))
+    session.timer.unref?.()
+    signal?.addEventListener('abort', session.onAbort, { once: true })
     sessions.set(token, session)
     return {
       descriptor: {
@@ -297,20 +295,47 @@ export function createHarnessBridge(services) {
     } catch (error) {
       return bridgeJson(res, error.status || 400, { ok: false, error: String((error && error.message) || error) })
     }
+    // A session may close while a request body is being received.
+    if (sessions.get(token) !== session || session.signal.aborted || Date.now() >= session.expiresAt || res.destroyed) {
+      close(token)
+      return bridgeJson(res, 409, { ok: false, error: 'roundtable tool call was cancelled' })
+    }
     let data
     try {
       data = raw ? JSON.parse(raw) : null
     } catch {
       return bridgeJson(res, 400, { ok: false, error: 'invalid json' })
     }
-    const calls = data && Array.isArray(data.calls) ? data.calls : null
-    if (!calls || !calls.length) return bridgeJson(res, 400, { ok: false, error: 'calls must be a non-empty array' })
-    if (calls.length > MAX_CALLS_PER_REQUEST) {
-      return bridgeJson(res, 400, { ok: false, error: `too many calls in one batch (max ${MAX_CALLS_PER_REQUEST})` })
+    const clientGone = new AbortController()
+    const abortCall = () => clientGone.abort()
+    res.once?.('close', abortCall)
+    try {
+      const result = await executeCalls(token, data?.calls, clientGone.signal)
+      return bridgeJson(res, result.status || 200, result)
+    } finally {
+      res.removeListener?.('close', abortCall)
     }
+  }
+
+  // The embedded engine and HTTP adapter share identity, allowlist, budget,
+  // cancellation and the DSH execution pipeline. Never retry via another
+  // transport: the tool may have already had effects.
+  async function executeCalls(token, calls, signal) {
+    const fail = (status, error) => ({ ok: false, status, error })
+    if (disposed) return fail(503, 'Harness bridge 已关闭')
+    const session = sessions.get(token)
+    if (!session || Date.now() >= session.expiresAt) {
+      close(token)
+      return fail(401, 'invalid or expired bridge token')
+    }
+    if (session.signal.aborted || signal?.aborted) return fail(409, 'roundtable tool call was cancelled')
+    if (typeof services.tools?.execute !== 'function') return fail(503, 'DSH tools are unavailable')
+    if (!Array.isArray(calls) || !calls.length) return fail(400, 'calls must be a non-empty array')
+    if (calls.length > MAX_CALLS_PER_REQUEST) return fail(400, `too many calls in one batch (max ${MAX_CALLS_PER_REQUEST})`)
+    if (Buffer.byteLength(JSON.stringify({ calls })) > MAX_BODY_BYTES) return fail(413, '请求体过大')
     if (services.agents.get(session.agent.id) !== session.agent) {
       close(token)
-      return bridgeJson(res, 409, { ok: false, error: 'the calling DSH Agent is no longer live' })
+      return fail(409, 'the calling DSH Agent is no longer live')
     }
 
     const outputs = new Array(calls.length).fill(null)
@@ -348,16 +373,25 @@ export function createHarnessBridge(services) {
 
     if (pending.length) {
       session.calls += pending.length
+      const runSignal = signal ? AbortSignal.any([session.signal, signal]) : session.signal
+      // HTTP fetch previously unblocked the caller immediately on abort, even
+      // when a tool takes time to release its own resources.
+      let abortCall
+      const cancelled = new Promise((_, reject) => {
+        abortCall = () => reject(runSignal.reason || new Error('本轮已停止'))
+        runSignal.addEventListener('abort', abortCall, { once: true })
+      })
       let batch = null
       try {
-        batch = await services.agents.withInitiator(
+        const execution = services.agents.withInitiator(
           session.agent,
           () => services.tools.execute({
             calls: pending.map((item) => item.block),
             agent: session.agent,
-            signal: session.signal,
+            signal: runSignal,
           }),
         )
+        batch = await Promise.race([execution, cancelled])
       } catch (error) {
         for (const item of pending) {
           const cause = error && error.cause
@@ -369,6 +403,8 @@ export function createHarnessBridge(services) {
             }`,
           }
         }
+      } finally {
+        runSignal.removeEventListener('abort', abortCall)
       }
       if (batch) {
         const entries = Array.isArray(batch.results) ? batch.results : []
@@ -391,7 +427,7 @@ export function createHarnessBridge(services) {
       isError: true,
       text: 'Harness bridge did not produce a result.',
     })
-    return bridgeJson(res, 200, { ok: true, results })
+    return { ok: true, results }
   }
 
   return {
@@ -400,13 +436,10 @@ export function createHarnessBridge(services) {
     open,
     close,
     handleRequest,
+    executeCalls,
     dispose() {
       disposed = true
-      for (const session of sessions.values()) {
-        if (session.ownController) session.ownController.abort()
-        if (session.signal && session.onAbort) session.signal.removeEventListener('abort', session.onAbort)
-      }
-      sessions.clear()
+      for (const token of sessions.keys()) close(token)
     },
   }
 }

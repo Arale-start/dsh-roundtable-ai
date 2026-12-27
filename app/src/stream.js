@@ -19,21 +19,49 @@ import {
   buildToolFinalizeMessages,
   buildRequestContext,
   callProvider,
+  createTimeoutWatchdog,
   httpErrorKind,
   isDeepSeekOfficial,
   looksLikeRawToolMarkup,
   mergeUsage,
   networkErrorText,
   normalizeUsage,
+  raceAbort,
+  readResponseText,
   reasoningTextOf,
+  resolveTimeoutPolicy,
   seatMessages,
+  timeoutErrorMessage,
+  timeoutOptionsOf,
   validateRequest,
 } from './chat.js'
-import { createToolEventReporter, toolCallInfo } from './tool-events.js'
+import { createToolEventReporter, appendToolResults } from './tool-events.js'
 import { selectProviders } from './roster.js'
 
 function abortedStreamText() {
-  return '已中止：另一项 API 调用失败，本轮已停止。'
+  return '本轮已停止，后续调用已取消。'
+}
+
+// On ordinary deltas avoid repeatedly normalizing and searching the whole
+// answer. All forms recognized by tool-markup.js start with one of these
+// prefixes. Preserve partial prefixes across frames (including long spaces),
+// and defer to the shared detector once a candidate is seen.
+function markupGuard() {
+  let prefix = ''
+  let candidate = false
+  return (piece, fullText) => {
+    if (!candidate) {
+      if (!prefix && !piece.includes('<')) return false
+      const probe = prefix + piece
+      candidate = /<\s*(?:[｜|]|tool_call|function_call|invoke)/iu.test(probe)
+      if (!candidate) {
+        const tail = probe.slice(probe.lastIndexOf('<') + 1).trimStart()
+        prefix = tail.length < 'function_call'.length ? '<' + tail : ''
+        return false
+      }
+    }
+    return looksLikeRawToolMarkup(fullText)
+  }
 }
 
 function normalizeToolCalls(rawCalls, iteration) {
@@ -53,7 +81,12 @@ function normalizeToolCalls(rawCalls, iteration) {
  * @param {import('./roster.js').Provider} provider
  * @param {{
  *   messages: {role: string, content: string}[],
- *   timeoutMs?: number,
+ *   timeoutMs?: number | { firstResponseMs?: number, idleMs?: number, totalMs?: number },
+ *   firstResponseMs?: number,
+ *   idleMs?: number,
+ *   totalMs?: number,
+ *   timeoutPolicy?: { firstResponseMs?: number, idleMs?: number, totalMs?: number },
+ *   timeouts?: { firstResponseMs?: number, idleMs?: number, totalMs?: number },
  *   fetchImpl?: typeof fetch,
  *   onDelta?: (text: string) => void,
  *   onReasoning?: (text: string) => void,
@@ -62,6 +95,7 @@ function normalizeToolCalls(rawCalls, iteration) {
  *   maxToolRounds?: number,
  *   onToolStart?: (info: {id: string, name: string, arguments: string, category: string, summary: string}) => void,
  *   onToolEnd?: (info: {id: string, name: string, arguments: string, category: string, summary: string, ms: number}, result: {text?: string, isError?: boolean}) => void,
+ *   onContext?: (info: {context: {total: number, system: number, tools: number, conversation: number}, usage: any, iteration: number}) => void,
  * }} options
  */
 export async function streamProvider(provider, options) {
@@ -83,13 +117,16 @@ export async function streamProvider(provider, options) {
     }
   }
 
-  const timeoutMs = options.timeoutMs || 120_000
+  // Each hop below gets a fresh watchdog built from this policy. A numeric
+  // legacy `timeoutMs` maps to all three deadlines; see resolveTimeoutPolicy.
+  const timeoutPolicy = resolveTimeoutPolicy(options)
   const doFetch = options.fetchImpl || globalThis.fetch
   const externalSignal = options.signal && typeof options.signal === 'object' ? options.signal : null
   const onDelta = typeof options.onDelta === 'function' ? options.onDelta : () => {}
   const onReasoning = typeof options.onReasoning === 'function' ? options.onReasoning : () => {}
   const onToolStart = typeof options.onToolStart === 'function' ? options.onToolStart : () => {}
   const onToolEnd = typeof options.onToolEnd === 'function' ? options.onToolEnd : () => {}
+  const onContext = typeof options.onContext === 'function' ? options.onContext : () => {}
   const toolDefinitions = Array.isArray(options.tools) ? options.tools : []
   const toolExecutor = typeof options.toolExecutor === 'function' ? options.toolExecutor : null
   const configuredRounds = Number.isFinite(Number(options.maxToolRounds))
@@ -98,8 +135,6 @@ export async function streamProvider(provider, options) {
   const maxToolRounds = toolDefinitions.length && toolExecutor
     ? Math.max(0, Math.min(24, Math.trunc(configuredRounds)))
     : 0
-  // Safety cap for one assistant turn (not a model-account quota).
-  const maxCallsPerTurn = 16
   const messages = Array.isArray(options.messages) ? options.messages.slice() : []
   const initialMessages = messages.map((message) => ({ ...message }))
   const toolLog = []
@@ -112,6 +147,8 @@ export async function streamProvider(provider, options) {
   let toolCallsUsed = 0
   let toolFallback = false
   let iteration = 0
+  // Scope this capability to one invocation. Never share it across providers.
+  let includeUsage = true
   /** @type {string[]} */
   const reasoningParts = []
 
@@ -137,32 +174,9 @@ export async function streamProvider(provider, options) {
     fatal: meta.apiError !== false,
     aborted: meta.aborted === true,
     httpStatus: Number(meta.httpStatus) || 0,
+    ...(meta.timeoutKind ? { timeoutKind: meta.timeoutKind } : {}),
     ms: Date.now() - startedAt,
   })
-
-  /** Execute one tool call (or refuse it past the per-turn safety cap). */
-  const runTool = async (call, index) => {
-    const info = toolCallInfo(call)
-    onToolStart(info)
-    const toolStartedAt = Date.now()
-    let result
-    if (index >= maxCallsPerTurn) {
-      result = {
-        isError: true,
-        text: `本轮单次回复的工具调用已达到安全上限（每次回复最多 ${maxCallsPerTurn} 次），本次未执行；这是本次回复的调用数量安全上限，不是模型账户额度。`,
-      }
-    } else {
-      try {
-        result = await toolExecutor({ id: call.id, name: call.name, arguments: call.arguments })
-      } catch (error) {
-        result = { isError: true, text: `工具执行失败：${String((error && error.message) || error)}` }
-      }
-      if (!result || typeof result !== 'object') result = { isError: false, text: String(result ?? '') }
-      toolCallsUsed += 1
-    }
-    onToolEnd({ ...info, ms: Date.now() - toolStartedAt }, result)
-    return result
-  }
 
   for (;;) {
     if (externalSignal && externalSignal.aborted) {
@@ -172,7 +186,11 @@ export async function streamProvider(provider, options) {
     const finalizing = maxToolRounds > 0 && !toolFallback && iteration >= maxToolRounds && toolLog.length > 0
     const requestMessages = finalizing ? buildToolFinalizeMessages(initialMessages, toolLog) : messages
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    let timeoutKind = ''
+    const watchdog = createTimeoutWatchdog(timeoutPolicy, (kind) => {
+      timeoutKind = kind
+      controller.abort()
+    })
     const onExternalAbort = () => controller.abort()
     if (externalSignal) {
       if (externalSignal.aborted) controller.abort()
@@ -203,14 +221,25 @@ export async function streamProvider(provider, options) {
       // Usage belongs to this request only; context.total must reflect the last
       // request, not an earlier hop that happened to report usage.
       lastUsage = null
-      let response = await sendRequest(true)
+      const priorUsage = mergedUsage
+      let response = await raceAbort(sendRequest(includeUsage), controller.signal)
       if (!response.ok) {
-        let raw = await response.text()
+        // The upstream answered with an HTTP error. Consume its body under the
+        // same idle/total budget so a stalled error body cannot hang the seat.
+        watchdog.progress()
+        let raw = await readResponseText(response, { signal: controller.signal, watchdog })
         // Some strict relays reject the unknown `stream_options` field. Retry the
         // same request once without it instead of failing the whole seat.
-        if (response.status === 400 && /stream_options/i.test(raw)) {
-          response = await sendRequest(false)
-          if (!response.ok) raw = await response.text()
+        if (includeUsage && response.status === 400 && /stream_options/i.test(raw)) {
+          response = await raceAbort(sendRequest(false), controller.signal)
+          if (response.ok) includeUsage = false
+          else {
+            watchdog.progress()
+            raw = await readResponseText(response, { signal: controller.signal, watchdog })
+          }
+        }
+        if (timeoutKind) {
+          return fail(timeoutErrorMessage(timeoutKind, timeoutPolicy), { errorKind: 'timeout', timeoutKind })
         }
         if (!response.ok) {
           // A provider that rejects the tools field should still be usable. Only
@@ -220,9 +249,10 @@ export async function streamProvider(provider, options) {
             // (or refuse streaming outright). Keep the tools by falling back to the
             // non-streaming tool loop instead of silently dropping them.
             if (/(stream|sse)/i.test(raw)) {
+              watchdog.dispose()
               const result = await callProvider(provider, {
                 messages: options.messages,
-                timeoutMs,
+                ...timeoutOptionsOf(options),
                 fetchImpl: doFetch,
                 signal: externalSignal,
                 tools: toolDefinitions,
@@ -230,6 +260,7 @@ export async function streamProvider(provider, options) {
                 maxToolRounds,
                 onToolStart,
                 onToolEnd,
+                onContext,
                 onReasoning,
               })
               if (result.ok && result.text) onDelta(result.text)
@@ -251,19 +282,25 @@ export async function streamProvider(provider, options) {
           )
         }
       }
+      if (timeoutKind) {
+        return fail(timeoutErrorMessage(timeoutKind, timeoutPolicy), { errorKind: 'timeout', timeoutKind })
+      }
 
-      const contentType = String(response.headers.get('content-type') || '')
+      const contentType = String(response.headers.get('content-type') || '').toLowerCase()
       let hopContent = ''
       let hopReasoning = ''
       let guardHeld = ''
       let guardReleased = false
+      let holdingMarkup = false
       let hopProtocolError = false
       /** @type {{id:string, name:string, arguments:string}[]} */
       let hopCalls = []
 
       if (!contentType.includes('text/event-stream')) {
         // The provider ignored `stream: true`: parse it as one plain response.
-        const raw = await response.text()
+        // Its first body chunk is the first effective response; later chunks
+        // reset the idle timer (readResponseText feeds the watchdog).
+        const raw = await readResponseText(response, { signal: controller.signal, watchdog })
         let parsed = null
         try {
           parsed = raw ? JSON.parse(raw) : null
@@ -274,9 +311,12 @@ export async function streamProvider(provider, options) {
         const chunkUsage = normalizeUsage(parsed && parsed.usage)
         if (chunkUsage) {
           lastUsage = chunkUsage
-          mergedUsage = mergeUsage(mergedUsage, chunkUsage)
+          mergedUsage = mergeUsage(priorUsage, chunkUsage)
         }
         const choice = parsed && Array.isArray(parsed.choices) ? parsed.choices[0] : null
+        if (['length', 'content_filter'].includes(choice?.finish_reason)) {
+          return fail('上游提前截断了回复，未执行本次工具调用。', { errorKind: 'truncated' })
+        }
         const message = choice && choice.message && typeof choice.message === 'object'
           ? choice.message
           : (choice && typeof choice.text === 'string' ? { role: 'assistant', content: choice.text } : null)
@@ -306,11 +346,15 @@ export async function streamProvider(provider, options) {
         const decoder = new TextDecoder()
         let buffer = ''
         let done = false
+        let streamError = ''
+        let finished = false
         const toolAcc = new Map()
+        const rawContent = markupGuard()
+        const rawReasoning = markupGuard()
         const pushContent = (piece) => {
           if (!piece || hopProtocolError) return
           hopContent += piece
-          if (looksLikeRawToolMarkup(hopContent)) {
+          if (rawContent(piece, hopContent)) {
             hopProtocolError = true
             return
           }
@@ -319,18 +363,13 @@ export async function streamProvider(provider, options) {
             return
           }
           guardHeld += piece
-          const trimmed = guardHeld.trimStart()
-          if (!trimmed) return
-          // Plain answers usually don't start with a markup character. Hold a
-          // leading `<`/`｜` just long enough to tell raw tool markup from HTML.
-          if (!/^[<｜|]/u.test(trimmed)) {
-            guardReleased = true
-            const out = guardHeld
-            guardHeld = ''
-            onDelta(out)
-            return
+          if (!holdingMarkup) {
+            const trimmed = piece.trimStart()
+            if (!trimmed) return
+            // Leading markup may be ordinary HTML. Delay only that prefix.
+            holdingMarkup = /^[<｜|]/u.test(trimmed)
           }
-          if (trimmed.length >= 160) {
+          if (!holdingMarkup || guardHeld.trimStart().length >= 160) {
             guardReleased = true
             const out = guardHeld
             guardHeld = ''
@@ -343,18 +382,23 @@ export async function streamProvider(provider, options) {
           const chunkUsage = normalizeUsage(parsed && parsed.usage)
           if (chunkUsage) {
             lastUsage = chunkUsage
-            mergedUsage = mergeUsage(mergedUsage, chunkUsage)
+            mergedUsage = mergeUsage(priorUsage, chunkUsage)
           }
           const choice = parsed && Array.isArray(parsed.choices) ? parsed.choices[0] : null
+          if (choice?.finish_reason) finished = true
+          if (['length', 'content_filter'].includes(choice?.finish_reason)) {
+            streamError = '上游提前截断了回复，未执行本次工具调用。'
+            return
+          }
           const delta = choice && choice.delta && typeof choice.delta === 'object' ? choice.delta : null
           if (!delta) return
           const reasoning = reasoningTextOf(delta)
           if (reasoning) {
-            if (looksLikeRawToolMarkup(`${hopReasoning}${reasoning}`)) {
+            hopReasoning += reasoning
+            if (rawReasoning(reasoning, hopReasoning)) {
               hopProtocolError = true
               return
             }
-            hopReasoning += reasoning
             onReasoning(reasoning)
           }
           const content = (typeof delta.content === 'string' && delta.content)
@@ -367,7 +411,21 @@ export async function streamProvider(provider, options) {
             for (const rawCall of delta.tool_calls) {
               if (!rawCall || typeof rawCall !== 'object') continue
               const fn = rawCall.function && typeof rawCall.function === 'object' ? rawCall.function : {}
-              const index = Number.isInteger(rawCall.index) ? rawCall.index : toolAcc.size
+              // A few relays omit index on continuation chunks. Only infer
+              // the target when a single call is unambiguous.
+              let index = rawCall.index
+              if (!Number.isInteger(index)) {
+                const same = rawCall.id && [...toolAcc.values()].find((item) => item.id === rawCall.id)
+                if (same) index = same.index
+                else if (!rawCall.id && !fn.name && toolAcc.size === 1) index = toolAcc.keys().next().value
+                else if (!rawCall.id && !fn.name) {
+                  streamError = '上游工具参数缺少调用标识，未执行本次工具调用。'
+                  return
+                } else {
+                  index = toolAcc.size
+                  while (toolAcc.has(index)) index++
+                }
+              }
               let entry = toolAcc.get(index)
               if (!entry) {
                 entry = { index, id: '', name: '', arguments: '' }
@@ -384,46 +442,75 @@ export async function streamProvider(provider, options) {
             }
           }
         }
-        while (!done) {
-          if (externalSignal && externalSignal.aborted) {
-            try {
-              await reader.cancel()
-            } catch {
-              /* already closed */
-            }
-            return fail(abortedStreamText(), { apiError: false, errorKind: 'aborted', aborted: true })
-          }
-          const chunk = await reader.read()
-          if (chunk.done) break
-          buffer += decoder.decode(chunk.value, { stream: true })
-          const lines = buffer.split(/\r?\n/)
-          buffer = lines.pop() || ''
-          for (const line of lines) {
-            const trimmed = line.trim()
-            if (!trimmed.startsWith('data:')) continue
-            const payload = trimmed.slice(5).trim()
-            if (!payload || payload === '[DONE]') {
-              if (payload === '[DONE]') done = true
-              continue
-            }
-            let parsed = null
-            try {
-              parsed = JSON.parse(payload)
-            } catch {
-              continue
-            }
-            handlePayload(parsed)
-            if (hopProtocolError) break
-          }
-          if (hopProtocolError) break
-        }
         try {
-          await reader.cancel()
-        } catch {
-          /* already closed */
+          while (!done) {
+            if (externalSignal && externalSignal.aborted) {
+              return fail(abortedStreamText(), { apiError: false, errorKind: 'aborted', aborted: true })
+            }
+            // raceAbort makes the idle/first/total timers effective even when a
+            // test stream (or relay) ignores the fetch AbortSignal.
+            const chunk = await raceAbort(reader.read(), controller.signal)
+            // Some relays close immediately after the last JSON payload.
+            if (chunk.done) {
+              buffer += decoder.decode() + '\n'
+              done = true
+            } else {
+              const decoded = decoder.decode(chunk.value, { stream: true })
+              buffer += decoded
+              // Do not rescan a long, still-incomplete JSON line on every read.
+              if (!decoded.includes('\n')) continue
+            }
+            const lines = buffer.split(/\r?\n/)
+            buffer = lines.pop() || ''
+            for (const line of lines) {
+              const trimmed = line.trim()
+              if (!trimmed.startsWith('data:')) continue
+              const payload = trimmed.slice(5).trim()
+              if (!payload || payload === '[DONE]') {
+                if (payload === '[DONE]') {
+                  finished = true
+                  done = true
+                  break
+                }
+                continue
+              }
+              let parsed = null
+              try {
+                parsed = JSON.parse(payload)
+              } catch {
+                streamError = '上游返回了无法解析的流式数据，本次回复不完整。'
+                break
+              }
+              if (parsed?.error) {
+                streamError = '上游在输出过程中返回错误，本次回复不完整。'
+                break
+              }
+              handlePayload(parsed)
+              if (hopProtocolError || streamError) break
+              // Any real data payload counts as progress: content, reasoning,
+              // tool_calls deltas, finish_reason, usage, even a role-only frame.
+              // Blank SSE comments/keep-alives never reach this point.
+              watchdog.progress()
+              if (timeoutKind) break
+            }
+            if (hopProtocolError || streamError || timeoutKind) break
+          }
+        } finally {
+          try {
+            await reader.cancel()
+          } catch {
+            /* already closed */
+          }
+        }
+        if (timeoutKind) {
+          return fail(timeoutErrorMessage(timeoutKind, timeoutPolicy), { errorKind: 'timeout', timeoutKind })
         }
         if (hopProtocolError) {
           return fail(RAW_TOOL_MARKUP_ERROR, { errorKind: 'protocol' })
+        }
+        if (streamError) return fail(streamError, { errorKind: 'stream' })
+        if (toolAcc.size && !finished) {
+          return fail('上游工具调用流提前中断，未执行本次工具调用。', { errorKind: 'stream' })
         }
         hopCalls = [...toolAcc.values()]
           .filter((entry) => entry.name)
@@ -435,18 +522,35 @@ export async function streamProvider(provider, options) {
           }))
       }
 
+      // The network phase of this hop is over. Stop its timers before tool
+      // execution (tools are not charged to model-request timeouts) and report
+      // a timeout that fired on the final read before interpreting the result.
+      watchdog.dispose()
+      if (timeoutKind) {
+        return fail(timeoutErrorMessage(timeoutKind, timeoutPolicy), { errorKind: 'timeout', timeoutKind })
+      }
+
       if (hopProtocolError) {
         return fail(RAW_TOOL_MARKUP_ERROR, { errorKind: 'protocol' })
       }
+      if (externalSignal?.aborted) return fail(abortedStreamText(), { apiError: false, errorKind: 'aborted', aborted: true })
       if (!guardReleased && guardHeld.trim()) {
         guardReleased = true
         const held = guardHeld
         guardHeld = ''
         onDelta(held)
       }
-      if (looksLikeRawToolMarkup(hopContent)) {
+      if (looksLikeRawToolMarkup(hopContent) || looksLikeRawToolMarkup(hopReasoning)) {
         return fail(RAW_TOOL_MARKUP_ERROR, { errorKind: 'protocol' })
       }
+      // Live prompt size for this hop. Emitting before tool execution lets the
+      // panel update while a long worker task is still running, instead of
+      // waiting for task-done and using the cumulative task usage.
+      onContext({
+        context: buildRequestContext(requestMessages, useTools ? toolDefinitions : [], lastUsage),
+        usage: lastUsage,
+        iteration,
+      })
 
       if (hopCalls.length) {
         // Content emitted alongside tool calls is a pre-tool explanation: it has
@@ -464,17 +568,9 @@ export async function streamProvider(provider, options) {
             function: { name: call.name, arguments: call.arguments },
           })),
         })
-        for (const [index, call] of hopCalls.entries()) {
-          const result = await runTool(call, index)
-          const toolText = String((result && result.text) || (result && result.isError ? '工具调用失败' : '（工具没有返回文本）'))
-          toolLog.push({ name: call.name, isError: Boolean(result && result.isError), text: toolText })
-          messages.push({
-            role: 'tool',
-            tool_call_id: call.id,
-            name: call.name,
-            content: toolText.slice(0, 16_000),
-          })
-        }
+        toolCallsUsed += await appendToolResults(hopCalls, {
+          toolExecutor, signal: externalSignal, onToolStart, onToolEnd, messages, toolLog,
+        })
         iteration += 1
         continue
       }
@@ -493,18 +589,22 @@ export async function streamProvider(provider, options) {
         ms: Date.now() - startedAt,
       })
     } catch (error) {
+      watchdog.dispose()
       if (externalSignal && externalSignal.aborted) {
         return fail(abortedStreamText(), { apiError: false, errorKind: 'aborted', aborted: true })
+      }
+      if (timeoutKind) {
+        return fail(timeoutErrorMessage(timeoutKind, timeoutPolicy), { errorKind: 'timeout', timeoutKind })
       }
       const aborted = error && (error.name === 'AbortError' || error.code === 'ABORT_ERR')
       return fail(
         aborted
-          ? `请求超时（${Math.round(timeoutMs / 1000)} 秒）`
+          ? timeoutErrorMessage('aborted', timeoutPolicy)
           : networkErrorText(error),
-        { errorKind: aborted ? 'timeout' : 'network' },
+        { errorKind: aborted ? 'timeout' : 'network', ...(aborted ? { timeoutKind: 'aborted' } : {}) },
       )
     } finally {
-      clearTimeout(timer)
+      watchdog.dispose()
       if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort)
     }
   }
@@ -518,7 +618,12 @@ export async function streamProvider(provider, options) {
  *   targets?: string[],
  *   roster: import('./roster.js').Provider[],
  *   mode?: 'parallel' | 'sequential',
- *   timeoutMs?: number,
+ *   timeoutMs?: number | { firstResponseMs?: number, idleMs?: number, totalMs?: number },
+ *   firstResponseMs?: number,
+ *   idleMs?: number,
+ *   totalMs?: number,
+ *   timeoutPolicy?: { firstResponseMs?: number, idleMs?: number, totalMs?: number },
+ *   timeouts?: { firstResponseMs?: number, idleMs?: number, totalMs?: number },
  *   fetchImpl?: typeof fetch,
  *   emit?: (event: object) => void,
  * }} request
@@ -533,6 +638,7 @@ export async function askStream(request) {
 
   const roster = Array.isArray(request.roster) ? request.roster : []
   const seats = selectProviders(roster, request.targets)
+  const signal = request.signal || request.externalSignal
   if (!seats.length) {
     emit({ type: 'failed', error: '没有选中任何 API' })
     return
@@ -556,6 +662,7 @@ export async function askStream(request) {
   const peerNotes = []
 
   const runSeat = async (provider) => {
+    if (signal?.aborted) return
     emit({ type: 'seat-start', id: provider.id })
     const harnessOptions = request.harness && typeof request.harness === 'object'
       ? {
@@ -565,11 +672,15 @@ export async function askStream(request) {
       }
       : null
     const result = await streamProvider(provider, {
-      messages: seatMessages(request, roster, provider, peerNotes.slice()),
-      timeoutMs: request.timeoutMs,
+      messages: seatMessages(request, seats, provider, peerNotes.slice()),
+      signal,
+      ...timeoutOptionsOf(request),
       fetchImpl: request.fetchImpl,
       onDelta: (text) => emit({ type: 'delta', id: provider.id, text }),
       onReasoning: (text) => emit({ type: 'reasoning-delta', phase: 'peer', seatId: provider.id, text }),
+      onContext: (info) => {
+        if (info && info.context) emit({ type: 'seat-context', id: provider.id, context: info.context })
+      },
       ...createToolEventReporter(emit, { phase: 'peer', seatId: provider.id }),
       ...(harnessOptions || {}),
     })
@@ -581,13 +692,14 @@ export async function askStream(request) {
 
   if (mode === 'sequential') {
     for (const provider of seats) {
+      if (signal?.aborted) break
       await runSeat(provider)
     }
   } else {
     await Promise.all(seats.map(runSeat))
   }
 
-  emit({ type: 'all-done', results, mode })
+  emit({ type: 'all-done', results, mode, ...(signal?.aborted ? { stopped: true } : {}) })
 }
 
 export { callProvider }

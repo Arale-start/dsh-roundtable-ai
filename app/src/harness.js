@@ -10,9 +10,9 @@
 // 纯函数（parseHarnessLine / summarizeHarnessEvents）单独导出，方便单测。
 
 import { spawn } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 const DSH_ROOT = process.env.DSH_ROOT || join(process.env.LOCALAPPDATA || '', 'Programs', 'DeepSeek Harness')
 export const DSH_EXE = process.env.DSH_EXE || join(DSH_ROOT, 'DeepSeek Harness.exe')
@@ -72,6 +72,9 @@ export function summarizeHarnessEvents(events) {
 
 /** 生成一个只覆盖 agent-default-model.model 的 --patch YAML 文件，返回文件路径。 */
 export function writeModelPatch(model, provider = DSH_PROVIDER) {
+  // Preserve simple model IDs, quote values with YAML syntax or line breaks.
+  const scalar = value => /^[A-Za-z][A-Za-z0-9_.-]*$/.test(value)
+    && !/^(?:null|yes|no|true|false|on|off)$/i.test(value) ? value : JSON.stringify(String(value))
   const dir = mkdtempSync(join(tmpdir(), 'ai-roundtable-dsh-'))
   const file = join(dir, 'model.patch.yml')
   const yaml = [
@@ -79,8 +82,8 @@ export function writeModelPatch(model, provider = DSH_PROVIDER) {
     '- id: agent-default-model',
     `  name: '@deepseek-ai/dsh-agent-default-model'`,
     '  config:',
-    `    provider: ${provider}`,
-    `    model: ${model}`,
+    `    provider: ${scalar(provider)}`,
+    `    model: ${scalar(model)}`,
     '',
   ].join('\n')
   writeFileSync(file, yaml, 'utf8')
@@ -115,6 +118,8 @@ export function runHarnessAgent(options) {
     signal,
     timeoutMs = 300_000,
   } = options
+  const failure = error => ({ ok: false, text: '', usage: null, error, cwd })
+  if (signal?.aborted) return Promise.resolve({ ...failure('Harness agent 已停止'), events: [] })
   return new Promise((resolve) => {
     const patchFile = writeModelPatch(model, provider)
     const args = ['--expose-internals', DSH_CLI, '--profile', 'headless', '--patch', patchFile, '--json', task]
@@ -126,28 +131,40 @@ export function runHarnessAgent(options) {
     if (apiKey) env.DEEPSEEK_API_KEY = apiKey
 
     const events = []
+    let settled = false
+    let timer
+    let child
     const settle = (result) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
       try {
-        rmSync(patchFile, { recursive: true, force: true })
+        unlinkSync(patchFile)
+        rmdirSync(dirname(patchFile))
       } catch {
-        /* 忽略清理失败 */
+        /* Do not remove unrelated files if the temporary directory changed. */
       }
       resolve({ ...result, events })
     }
-
-    const child = spawn(DSH_EXE, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] })
-    const timer = setTimeout(() => {
-      try {
-        child.kill('SIGTERM')
-      } catch {
-        /* ignore */
-      }
-      settle({ ok: false, text: '', usage: null, error: 'Harness agent 超时', cwd })
-    }, timeoutMs)
+    const stop = (message) => {
+      try { child.kill('SIGTERM') } catch { /* already exited */ }
+      settle(failure(message))
+    }
+    const onAbort = () => stop('Harness agent 已停止')
+    try {
+      child = spawn(DSH_EXE, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+    } catch (error) {
+      settle(failure(String(error.message || error)))
+      return
+    }
+    timer = setTimeout(() => stop('Harness agent 超时'), timeoutMs)
+    signal?.addEventListener('abort', onAbort, { once: true })
 
     let buffer = ''
     child.stdout.setEncoding('utf8')
     child.stdout.on('data', (chunk) => {
+      if (settled) return
       buffer += chunk
       const lines = buffer.split(/\r?\n/)
       buffer = lines.pop() || ''
@@ -168,6 +185,7 @@ export function runHarnessAgent(options) {
       settle({ ok: false, text: '', usage: null, error: String((error && error.message) || error), cwd })
     })
     child.on('close', (code) => {
+      if (settled) return
       clearTimeout(timer)
       const tail = parseHarnessLine(buffer)
       if (tail) {
@@ -178,14 +196,5 @@ export function runHarnessAgent(options) {
       settle(summary.ok ? summary : { ...summary, error: summary.error || `agent 退出码 ${code}` })
     })
 
-    if (signal) {
-      signal.addEventListener('abort', () => {
-        try {
-          child.kill('SIGTERM')
-        } catch {
-          /* ignore */
-        }
-      }, { once: true })
-    }
   })
 }

@@ -200,7 +200,7 @@ export function validateSessionId(sessionId, { required = true } = {}) {
     if (!required) return ''
     throw workspaceError('缺少 sessionId', 400)
   }
-  if (typeof sessionId !== 'string' || !SESSION_ID_PATTERN.test(sessionId)) {
+  if (typeof sessionId !== 'string' || !SESSION_ID_PATTERN.test(sessionId) || RESERVED_DEVICE_NAME.test(sessionId)) {
     throw workspaceError('sessionId 无效：只允许字母、数字、下划线和连字符，长度 1–80', 400)
   }
   return sessionId
@@ -297,7 +297,7 @@ async function secureDir(baseReal, dirPath, { create = false, label = '目录', 
   if (info) {
     if (!info.isDirectory()) throw workspaceError(`${label}不是目录：${resolved}`, 409)
     const real = await realpath(resolved)
-    if (!isPathInside(baseReal, real)) throw workspaceError(`${label}越出允许的工作区`, 403)
+    if (!isPathInside(baseReal, real) || relativePath(resolved, real) !== '') throw workspaceError(`${label}越出允许的工作区`, 403)
     return real
   }
   if (!create) throw workspaceError(`${label}不存在：${resolved}`, missingStatus)
@@ -318,7 +318,7 @@ async function secureDir(baseReal, dirPath, { create = false, label = '目录', 
     if (!error || error.code !== 'EEXIST') throw error
   }
   const real = await realpath(resolved)
-  if (!isPathInside(baseReal, real)) throw workspaceError(`${label}越出允许的工作区`, 403)
+  if (!isPathInside(baseReal, real) || relativePath(resolved, real) !== '') throw workspaceError(`${label}越出允许的工作区`, 403)
   return real
 }
 
@@ -378,9 +378,11 @@ function positiveInteger(value, fallback) {
   return Number.isInteger(number) && number > 0 ? number : fallback
 }
 
+const candidateOrder = new Intl.Collator('en', { numeric: true, sensitivity: 'base' })
+
 function compareCandidates(a, b) {
   if (a.type !== b.type) return a.type === 'dir' ? -1 : 1
-  const byName = a.name.localeCompare(b.name, 'en', { numeric: true, sensitivity: 'base' })
+  const byName = candidateOrder.compare(a.name, b.name)
   if (byName !== 0) return byName
   return a.name < b.name ? -1 : a.name > b.name ? 1 : 0
 }
@@ -459,23 +461,30 @@ export async function listDirectory(root, relative = '', options = {}) {
   }
   candidates.sort(compareCandidates)
   const truncated = candidates.length > limit
-  const entries = []
-  for (const candidate of candidates.slice(0, limit)) {
+  // Only stat the displayed page. Retain sorted positions across asynchronous
+  // completions; bound the batch even when passed a very large custom limit.
+  const page = candidates.slice(0, limit)
+  const inspect = async (candidate) => {
     let info = candidate.info
     if (!info) {
       try {
         info = await stat(candidate.childPath)
       } catch {
-        continue // entry vanished between readdir and stat
+        return null // entry vanished between readdir and stat
       }
     }
-    entries.push({
+    return {
       name: candidate.name,
       path: rel ? `${rel}/${candidate.name}` : candidate.name,
       type: candidate.type,
       size: candidate.type === 'file' ? info.size : 0,
       mtime: (info.mtime instanceof Date ? info.mtime : new Date(info.mtime)).toISOString(),
-    })
+    }
+  }
+  const entries = []
+  for (let i = 0; i < page.length; i += 8) {
+    const batch = await Promise.all(page.slice(i, i + 8).map(inspect))
+    entries.push(...batch.filter(Boolean))
   }
   return { root: rootReal, relative: rel, entries, truncated }
 }
@@ -520,9 +529,21 @@ async function readBytes(target, length) {
   if (!(length > 0)) return { buffer: Buffer.alloc(0), bytesRead: 0 }
   const handle = await openFile(target, 'r')
   try {
-    const buffer = Buffer.alloc(length)
-    const { bytesRead } = await handle.read(buffer, 0, length, 0)
-    return { buffer: buffer.subarray(0, bytesRead), bytesRead }
+    // Allocate for the actual file, not the download/Office ceiling (64 MiB).
+    // A successful fs.read() may return fewer bytes than requested.
+    const size = (await handle.stat()).size
+    const capacity = Math.min(size, length)
+    const buffer = Buffer.alloc(capacity)
+    let bytesRead = 0
+    while (bytesRead < capacity) {
+      const part = await handle.read(buffer, bytesRead, capacity - bytesRead, bytesRead)
+      if (!part.bytesRead) break
+      bytesRead += part.bytesRead
+    }
+    if (bytesRead !== capacity || (await handle.stat()).size !== size) {
+      throw workspaceError('读取期间文件大小发生变化，请刷新后重试', 409)
+    }
+    return { buffer, bytesRead }
   } finally {
     await handle.close().catch(() => {})
   }
@@ -531,7 +552,10 @@ async function readBytes(target, length) {
 async function readTextLimited(target, limit) {
   const { buffer, bytesRead } = await readBytes(target, limit + 1)
   const truncated = bytesRead > limit
-  const text = decodeText(buffer.subarray(0, Math.min(bytesRead, limit)))
+  // Leave an incomplete trailing UTF-8 sequence out of the preview.
+  const text = truncated
+    ? new TextDecoder().decode(buffer.subarray(0, limit), { stream: true })
+    : decodeText(buffer)
   return { text, truncated }
 }
 

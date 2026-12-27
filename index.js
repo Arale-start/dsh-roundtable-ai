@@ -11,18 +11,18 @@
 //   GET /roundtable-ai/workspace/preview -> inline HTML/PDF/image preview; Office via DSH officeKit -> PDF
 //   POST /roundtable-ai/workspace/open -> reveal an artifact folder/file in Explorer
 
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, lstatSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, normalize, resolve, sep } from 'node:path'
-import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
 
 import { createApp } from './app/src/server.js'
 import { createHarnessBridge, normalizeHarnessMode, selectHarnessTools } from './harness-bridge.js'
 import { PRESET_SKILLS, SKILL_LIMITS } from './app/src/skills.js'
-import { createWorkspaceHost } from './workspace.js'
+import { createWorkspaceHost, mimeTypeForName } from './workspace.js'
 
 export const name = 'roundtable-ai'
 export const inject = ['tools', 'agents']
@@ -37,7 +37,7 @@ const SKILL_OVERRIDE_FILE = join(DATA_DIR, 'skill-overrides.json')
 const PREFERRED_PORT = Number.isInteger(Number(process.env.ROUNDTABLE_AI_PORT))
   ? Number(process.env.ROUNDTABLE_AI_PORT)
   : 4400
-const PROBE_TIMEOUT_MS = 1500
+const MAX_PROXY_BODY = 40 * 1024 * 1024
 const OFFICE_PREVIEW_TIMEOUT_MS = 90_000
 
 const textResult = (text) => [{ type: 'text', text }]
@@ -57,27 +57,10 @@ function errorText(error) {
   return String((error && error.message) || error || 'unknown error')
 }
 
-/** Ask a loopback URL whether it is an AI Roundtable app. */
-async function probeRoundtable(baseUrl) {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS)
-  try {
-    const response = await fetch(`${baseUrl}/api/status`, { signal: controller.signal })
-    if (!response.ok) return null
-    const data = await response.json()
-    return data && Array.isArray(data.providers) ? data : null
-  } catch {
-    return null
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
-/**
- * Start (or attach to) the roundtable HTTP app. No timer/polling keeps this
- * alive: the server lives until the plugin fiber is disposed.
- */
-function createService() {
+// A compatible-looking status response does not prove that a server belongs
+// to this plugin or profile. Only communicate with our own embedded instance.
+function createService(executeHarnessCalls) {
+  const internalToken = randomUUID()
   let closed = false
   let state = {
     status: 'starting',
@@ -89,30 +72,14 @@ function createService() {
 
   const ready = (async () => {
     mkdirSync(DATA_DIR, { recursive: true })
-    const preferredUrl = `http://127.0.0.1:${PREFERRED_PORT}`
-
-    // Reuse an already-running compatible app first. This is how the old
-    // standalone server at :4400 is adopted without losing its localStorage.
-    const existing = await probeRoundtable(preferredUrl)
-    if (existing) {
-      if (closed) throw new Error('圆桌ai 插件已卸载')
-      state = { ...state, status: 'ready', url: preferredUrl, external: true, app: null }
-      return state
-    }
-
-    let app = createApp({ publicDir: APP_PUBLIC_DIR, dataDir: DATA_DIR })
-    let url = ''
+    const newApp = () => createApp({ publicDir: APP_PUBLIC_DIR, dataDir: DATA_DIR, internalToken, executeHarnessCalls })
+    let app = newApp()
+    let url
     try {
       ({ url } = await app.start(PREFERRED_PORT, '127.0.0.1'))
     } catch (error) {
-      if (!error || error.code !== 'EADDRINUSE') throw error
-      const raced = await probeRoundtable(preferredUrl)
-      if (raced) {
-        if (closed) throw new Error('圆桌ai 插件已卸载')
-        state = { ...state, status: 'ready', url: preferredUrl, external: true, app: null }
-        return state
-      }
-      app = createApp({ publicDir: APP_PUBLIC_DIR, dataDir: DATA_DIR })
+      if (error?.code !== 'EADDRINUSE') throw error
+      app = newApp()
       ;({ url } = await app.start(0, '127.0.0.1'))
     }
 
@@ -120,7 +87,7 @@ function createService() {
       await app.close().catch(() => {})
       throw new Error('圆桌ai 插件已卸载')
     }
-    state = { ...state, status: 'ready', url, external: false, app }
+    state = { ...state, status: 'ready', url, external: false, app, internalToken }
     return state
   })()
 
@@ -133,6 +100,7 @@ function createService() {
     getState: () => state,
     async close() {
       closed = true
+      await ready.catch(() => {})
       const app = state.app
       state = { ...state, app: null }
       if (app) await app.close().catch(() => {})
@@ -286,7 +254,7 @@ function seatPayload(provider) {
 
 async function statusOf(service, signal) {
   const svc = await service.ready
-  const response = await fetch(`${svc.url}/api/status`, { signal })
+  const response = await fetch(`${svc.url}/api/status`, { signal, headers: { 'x-roundtable-internal': svc.internalToken }, redirect: 'error' })
   const data = await response.json().catch(() => null)
   if (!response.ok || !data || !Array.isArray(data.providers)) {
     throw new Error(asText(data && data.error) || `圆桌服务返回 HTTP ${response.status}`)
@@ -298,7 +266,8 @@ async function postJson(service, path, payload, signal) {
   const svc = await service.ready
   const response = await fetch(`${svc.url}${path}`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', 'x-roundtable-internal': svc.internalToken },
+    redirect: 'error',
     body: JSON.stringify(payload),
     signal,
   })
@@ -342,7 +311,7 @@ async function askRoundtable(service, args, exec, harnessBridge) {
     throw new Error('architecture 只能是 project 或 debate')
   }
   const requestedHarnessMode = normalizeHarnessMode(args.harnessTools)
-  if (!requestedHarnessMode) {
+  if (!HARNESS_TOOLS_PARAMETER.enum.includes(requestedHarnessMode)) {
     throw new Error('harnessTools 只能是 off、readonly、workflow 或 all')
   }
   const requested = optionalStringArray(args, 'seatIds')
@@ -452,7 +421,8 @@ async function askRoundtable(service, args, exec, harnessBridge) {
   const svc = await service.ready
   const response = await fetch(`${svc.url}/api/ask/stream`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', 'x-roundtable-internal': svc.internalToken },
+    redirect: 'error',
     body: JSON.stringify(body),
     signal: exec.signal,
   })
@@ -483,6 +453,7 @@ async function askRoundtable(service, args, exec, harnessBridge) {
   let direct = null
   let synthesis = null
   let hostResult = null
+  let questions = null
   let abortedEvent = null
   let lastError = ''
   await readEventStream(response.body, (event) => {
@@ -490,6 +461,7 @@ async function askRoundtable(service, args, exec, harnessBridge) {
     if (event.type === 'failed') lastError = asText(event.error) || lastError
     if (architecture === 'project') {
       if (event.type === 'project-direct') direct = event
+      if (event.type === 'project-question') questions = event.gate?.questions
       if (event.type === 'synthesis-done') synthesis = event.result || null
       if (event.type === 'project-aborted') abortedEvent = event
     } else if (event.type === 'host-done') {
@@ -500,10 +472,15 @@ async function askRoundtable(service, args, exec, harnessBridge) {
   let answer = ''
   let ok = false
   let error = ''
-  // The native-facing server emits project-aborted when the lead fails or when
-  // two distinct execution members fail (a single member is retried and then
-  // reassigned / taken over by the lead). Surface the deterministic report to
-  // the calling DSH Agent instead of the generic "no answer" error.
+  // The host tool is single-shot. Return the actual clarification to the
+  // calling agent so it can ask the user and resubmit with the decision.
+  if (Array.isArray(questions) && questions.length && !abortedEvent) {
+    const choices = questions.map((q) => q.title + '（' + q.options.map((o) => o.label).join(' / ') + '）')
+    return {
+      ok: true, architecture, seatIds, error: '', ...harnessFields(),
+      answer: '主管需要用户确认后再执行，请将决定补充到原问题中重新提交：\n' + choices.join('\n'),
+    }
+  }
   if (architecture === 'project' && abortedEvent) {
     const report = asText(abortedEvent.report) || '本轮已中止，没有返回最终答案。'
     return {
@@ -536,7 +513,7 @@ async function askRoundtable(service, args, exec, harnessBridge) {
 async function askEachSeat(service, args, exec, harnessBridge) {
   const question = requireNonEmptyString(args, 'question')
   const requestedHarnessMode = normalizeHarnessMode(args.harnessTools)
-  if (!requestedHarnessMode) {
+  if (!HARNESS_TOOLS_PARAMETER.enum.includes(requestedHarnessMode)) {
     throw new Error('harnessTools 只能是 off、readonly、workflow 或 all')
   }
   const requested = optionalStringArray(args, 'seatIds')
@@ -585,9 +562,10 @@ async function askEachSeat(service, args, exec, harnessBridge) {
         error: asText(result.error),
       }
     })
+    const anySuccess = results.some((result) => result.ok)
     return {
-      ok: data.ok !== false,
-      error: asText(data.error),
+      ok: data.ok !== false && anySuccess,
+      error: asText(data.error) || (anySuccess ? '' : results.map((r) => r.label + '：' + r.error).join('；') || '没有座位返回答案'),
       results,
       harnessTools,
       ...(harnessHandle ? { harnessToolCalls: harnessHandle.stats().calls } : {}),
@@ -835,15 +813,26 @@ const NATIVE_AGENT_FILE = join(DATA_DIR, 'harness-agent.json')
 const NATIVE_BRIDGE_TTL_MS = 30 * 60 * 1000
 const MAX_JSON_BODY_BYTES = 64 * 1024
 
-async function readJsonRequest(req, limit = MAX_JSON_BODY_BYTES) {
+async function readLimitedBody(req, limit) {
   const chunks = []
   let size = 0
-  for await (const chunk of req) {
+  // Drain oversized requests without buffering them or destroying the socket
+  // before the caller can send a 413.
+  const tooLarge = () => {
+    req.resume?.()
+    throw Object.assign(new Error('请求体过大'), { status: 413 })
+  }
+  if (Number(req.headers?.['content-length']) > limit) tooLarge()
+  for await (const chunk of req.iterator?.({ destroyOnReturn: false }) ?? req) {
     size += chunk.length
-    if (size > limit) throw Object.assign(new Error('请求体过大'), { status: 413 })
+    if (size > limit) tooLarge()
     chunks.push(chunk)
   }
-  const raw = Buffer.concat(chunks).toString('utf8')
+  return Buffer.concat(chunks, size)
+}
+
+async function readJsonRequest(req, limit = MAX_JSON_BODY_BYTES) {
+  const raw = (await readLimitedBody(req, limit)).toString('utf8')
   if (!raw) return {}
   try {
     return JSON.parse(raw)
@@ -885,7 +874,7 @@ function writeNativeAgentFile(sessionId, agentPreset) {
 export function filterNativePermissionCatalog(catalog) {
   const options = (Array.isArray(catalog?.options) ? catalog.options : [])
     .filter((option) => option && typeof option.value === 'string'
-      && option.value !== 'auto' && option.value !== 'custom')
+      && ['read-only', 'workspace-write', 'danger-full-access'].includes(option.value))
     .map((option) => ({
       value: option.value,
       name: typeof option.name === 'string' ? option.name : option.value,
@@ -908,7 +897,14 @@ function isPathWithin(filePath, rootPath) {
 }
 
 function editableSkillRoot(filePath) {
-  return USER_SKILL_ROOTS.find((root) => isPathWithin(filePath, root)) || ''
+  try {
+    const root = USER_SKILL_ROOTS.find((item) => isPathWithin(filePath, item))
+    if (!root || !/\.md$/i.test(filePath) || !lstatSync(filePath).isFile()) return ''
+    if (!isPathWithin(realpathSync(filePath), realpathSync(root))) return ''
+    return root
+  } catch {
+    return ''
+  }
 }
 
 function readSkillOverrides() {
@@ -1006,7 +1002,7 @@ function dshSkillEntry(summary, definition) {
   const invocation = summary?.invocation || definition?.invocation || {}
   const modelInvocable = invocation.modelInvocable !== false
   const userInvocable = invocation.userInvocable !== false
-  const editable = Boolean(path && editableSkillRoot(path))
+  const editable = ['user-dsh', 'user-agents'].includes(summary?.source) && Boolean(path && editableSkillRoot(path))
   return {
     id: summary.name,
     command: summary.name,
@@ -1185,17 +1181,27 @@ function createNativeHarnessHost(ctx, harnessBridge) {
     if (!skills) return { skills: [], error: '当前 DSH profile 未启用 skills 服务' }
     const options = await skillViewOptions()
     const summaries = await skills.list(options)
-    const result = []
-    for (const summary of Array.isArray(summaries) ? summaries : []) {
-      if (!summary || typeof summary.name !== 'string' || !summary.name) continue
-      let definition = null
-      try {
-        definition = await skills.get(summary.name, options)
-      } catch {
-        /* a provider can withdraw between list and get */
+    // skills.get reads one definition from disk. Keep the provider's order
+    // and cap in-flight reads so a large library cannot flood the host.
+    const entries = (Array.isArray(summaries) ? summaries : [])
+      .filter(summary => typeof summary?.name === 'string' && summary.name)
+    const result = new Array(entries.length)
+    let next = 0
+    const load = async () => {
+      while (next < entries.length && !disposed) {
+        const index = next++
+        const summary = entries[index]
+        let definition = null
+        try {
+          definition = await skills.get(summary.name, options)
+        } catch {
+          /* a provider can withdraw between list and get */
+        }
+        result[index] = dshSkillEntry(summary, definition)
       }
-      result.push(dshSkillEntry(summary, definition))
     }
+    await Promise.all(Array.from({ length: Math.min(entries.length, 4) }, load))
+    if (disposed) throw new Error('圆桌ai 插件已卸载')
     return { skills: result, options, error: '' }
   }
 
@@ -1320,14 +1326,15 @@ function createNativeHarnessHost(ctx, harnessBridge) {
     }
     const modelInvocable = payload.modelInvocable !== false
     const userInvocable = payload.userInvocable !== false
-    mkdirSync(dir, { recursive: true })
+    mkdirSync(root, { recursive: true })
+    mkdirSync(dir)
     writeFileSync(path, buildSkillMarkdown({
       name,
       description,
       instructions,
       modelInvocable,
       userInvocable,
-    }))
+    }), { flag: 'wx' })
     return {
       ok: true,
       skill: dshSkillEntry({
@@ -1357,12 +1364,12 @@ function createNativeHarnessHost(ctx, harnessBridge) {
     }
     const root = editableSkillRoot(path)
     if (!root) throw Object.assign(new Error('这个 skill 不在可写的全局目录中'), { status: 403 })
-    const parent = path.slice(0, Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')))
-    const target = /(?:^|[\\/])SKILL\.md$/i.test(path) ? parent : path
-    if (!target || !editableSkillRoot(target) || resolve(target) === resolve(root)) {
-      throw Object.assign(new Error('拒绝删除这个目录'), { status: 403 })
+    // Deleting a definition must never recursively remove sibling files.
+    unlinkSync(path)
+    const parent = dirname(path)
+    if (/(?:^|[\\/])SKILL\.md$/i.test(path) && resolve(parent) !== resolve(root)) {
+      try { rmdirSync(parent) } catch { /* preserve non-empty skill directories */ }
     }
-    rmSync(target, { recursive: true, force: true })
     return { ok: true, removed: name }
   }
 
@@ -1424,14 +1431,28 @@ function createNativeHarnessHost(ctx, harnessBridge) {
     }
   }
 
-  const openSession = async (permission) => {
+  // Native conversations share one hidden Agent and therefore one mutable
+  // DSH permission preset. Serialize acquisition, not execution.
+  let opening = Promise.resolve()
+  const openSession = (permission) => {
+    const next = opening.then(() => acquireSession(permission))
+    opening = next.catch(() => {})
+    return next
+  }
+  const acquireSession = async (permission) => {
     const agentHandle = await ensureAgent()
     const { permission: permissionService, options } = await permissionCatalog()
     const preset = typeof permission === 'string' ? permission : ''
     if (!options.some((option) => option.value === preset)) {
       throw Object.assign(new Error('请选择一个可用的 Harness 权限 preset'), { status: 400 })
     }
-    await permissionService.setPreset({ sessionId: agentHandle.agent.id, preset })
+    if (disposed) throw new Error('圆桌ai 插件已卸载')
+    const active = activeBridges.values().next().value
+    if (active && active.preset !== preset) {
+      throw Object.assign(new Error('另一个圆桌任务正在使用不同的工具权限。请选择相同权限，或等该任务结束后重试。'), { status: 409 })
+    }
+    if (!active) await permissionService.setPreset({ sessionId: agentHandle.agent.id, preset })
+    if (disposed) throw new Error('圆桌ai 插件已卸载')
     const opened = harnessBridge.open({
       agent: agentHandle.agent,
       mode: 'native',
@@ -1439,18 +1460,9 @@ function createNativeHarnessHost(ctx, harnessBridge) {
     })
     if (!opened) throw Object.assign(new Error('当前没有可用的 Harness 工具'), { status: 503 })
     const token = opened.descriptor.token
-    const timer = setTimeout(() => {
-      const current = activeBridges.get(token)
-      if (!current) return
-      activeBridges.delete(token)
-      try {
-        current.opened.close()
-      } catch {
-        /* already expired */
-      }
-    }, NATIVE_BRIDGE_TTL_MS + 5_000)
+    const timer = setTimeout(() => closeSession(token), NATIVE_BRIDGE_TTL_MS)
     timer.unref?.()
-    activeBridges.set(token, { opened, timer })
+    activeBridges.set(token, { opened, timer, preset, claimed: false })
     return {
       ok: true,
       permission: preset,
@@ -1482,6 +1494,12 @@ function createNativeHarnessHost(ctx, harnessBridge) {
     inspect,
     openSession,
     closeSession,
+    claimSession(token) {
+      const current = activeBridges.get(token)
+      if (!current || current.claimed) throw Object.assign(new Error('工具会话已过期或已在运行，请重新发送。'), { status: 409 })
+      current.claimed = true
+      return current.opened.descriptor
+    },
     listSkills,
     saveSkill,
     createSkill: createHarnessSkill,
@@ -1498,6 +1516,8 @@ function createNativeHarnessHost(ctx, harnessBridge) {
           /* ignore */
         }
       }
+      await opening
+      await pending?.catch(() => {})
       const current = handle
       handle = null
       if (current) await current.dispose().catch(() => {})
@@ -1506,9 +1526,9 @@ function createNativeHarnessHost(ctx, harnessBridge) {
 }
 
 export function apply(ctx) {
-  const service = createService()
-  ctx.effect(() => () => service.close(), 'roundtable-ai: embedded app server')
   const harnessBridge = createHarnessBridge({ tools: ctx.tools, agents: ctx.agents })
+  const service = createService(harnessBridge.executeCalls)
+  ctx.effect(() => () => service.close(), 'roundtable-ai: embedded app server')
   ctx.effect(() => () => harnessBridge.dispose(), 'roundtable-ai: harness tool bridge')
   const nativeHarness = createNativeHarnessHost(ctx, harnessBridge)
   ctx.effect(() => () => nativeHarness.dispose(), 'roundtable-ai: native hidden harness agent')
@@ -1557,14 +1577,45 @@ export function apply(ctx) {
   }
 
   ctx.inject(['webServer'], (web) => {
-    harnessBridge.setOrigin(web.webServer.getOrigin())
-    web.effect(() => web.webServer.register({
+    let origin = ''
+    let originHost = ''
+    try {
+      const url = new URL(web.webServer.getOrigin())
+      origin = url.origin
+      originHost = url.host
+    } catch {
+      // A carrier without a local origin can still serve the UI without tools.
+    }
+    harnessBridge.setOrigin(origin)
+    const register = (route) => web.webServer.register({
+      ...route,
+      handler(req, res) {
+        const headers = req.headers || {}
+        const site = headers['sec-fetch-site']
+        const localHost = headers.host && /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(headers.host)
+        const localOrigin = localHost && headers.origin === 'http://' + headers.host
+        // The desktop renderer uses dsh-app://app/ and forwards relative URLs
+        // through the local HTTP carrier, which can rewrite Fetch Metadata.
+        const desktop = headers.origin === 'dsh-app://app'
+        const appHost = headers.host === 'app' && (desktop || site === 'same-origin')
+        if ((site && site !== 'same-origin' && site !== 'none' && !desktop)
+          || (headers.origin !== undefined && headers.origin !== origin && !localOrigin && !desktop)
+          || (headers.host && headers.host !== originHost && !localHost && !appHost)) {
+          return sendJson(res, 403, { ok: false, error: '仅允许 Harness 同源请求' })
+        }
+        if (req.method === 'POST' && req.headers && !/^application\/json(?:\s*;|$)/i.test(headers['content-type'] || '')) {
+          return sendJson(res, 415, { ok: false, error: '需要 application/json' })
+        }
+        return route.handler(req, res)
+      },
+    })
+    web.effect(() => register({
       kind: 'exact',
       path: '/roundtable-ai/harness-bridge',
       auth: 'anonymous',
       handler: (req, res) => harnessBridge.handleRequest(req, res),
     }), 'roundtable-ai: harness tool bridge route')
-    web.effect(() => web.webServer.register({
+    web.effect(() => register({
       kind: 'exact',
       path: '/roundtable-ai/harness-info',
       auth: 'anonymous',
@@ -1580,7 +1631,7 @@ export function apply(ctx) {
         }
       },
     }), 'roundtable-ai: native harness info route')
-    web.effect(() => web.webServer.register({
+    web.effect(() => register({
       kind: 'exact',
       path: '/roundtable-ai/harness/open',
       auth: 'anonymous',
@@ -1591,7 +1642,12 @@ export function apply(ctx) {
         }
         try {
           const body = await readJsonRequest(req)
-          sendJson(res, 200, await nativeHarness.openSession(body.permission))
+          const result = await nativeHarness.openSession(body.permission)
+          if (res.destroyed) return nativeHarness.closeSession(result.bridge.token)
+          res.once?.('close', () => {
+            if (!res.writableFinished) nativeHarness.closeSession(result.bridge.token)
+          })
+          sendJson(res, 200, result)
         } catch (error) {
           sendJson(res, error && error.status ? error.status : 503, {
             ok: false,
@@ -1600,7 +1656,7 @@ export function apply(ctx) {
         }
       },
     }), 'roundtable-ai: native harness open route')
-    web.effect(() => web.webServer.register({
+    web.effect(() => register({
       kind: 'exact',
       path: '/roundtable-ai/harness/close',
       auth: 'anonymous',
@@ -1621,7 +1677,7 @@ export function apply(ctx) {
         }
       },
     }), 'roundtable-ai: native harness close route')
-    web.effect(() => web.webServer.register({
+    web.effect(() => register({
       kind: 'exact',
       path: '/roundtable-ai/skills',
       auth: 'anonymous',
@@ -1642,7 +1698,7 @@ export function apply(ctx) {
       ['/roundtable-ai/skills/create', 'createSkill'],
       ['/roundtable-ai/skills/delete', 'deleteSkill'],
     ]) {
-      web.effect(() => web.webServer.register({
+      web.effect(() => register({
         kind: 'exact',
         path,
         auth: 'anonymous',
@@ -1673,7 +1729,7 @@ export function apply(ctx) {
       ['/roundtable-ai/workspace/preview', 'handlePreview', 'workspace preview'],
       ['/roundtable-ai/workspace/open', 'handleOpen', 'workspace open'],
     ]) {
-      web.effect(() => web.webServer.register({
+      web.effect(() => register({
         kind: 'exact',
         path,
         auth: 'anonymous',
@@ -1682,7 +1738,7 @@ export function apply(ctx) {
     }
     // Native panel modules are served from the DSH origin so the React app can
     // reuse the same pure data modules without an iframe or cross-origin ESM.
-    web.effect(() => web.webServer.register({
+    web.effect(() => register({
       kind: 'prefix',
       path: '/roundtable-ai/shared',
       auth: 'anonymous',
@@ -1692,7 +1748,9 @@ export function apply(ctx) {
           return
         }
         const url = new URL(req.url || '/', 'http://localhost')
-        const relative = decodeURIComponent(url.pathname.replace(/^\/roundtable-ai\/shared\/?/, ''))
+        let relative
+        try { relative = decodeURIComponent(url.pathname.replace(/^\/roundtable-ai\/shared\/?/, '')) }
+        catch { return sendJson(res, 400, { ok: false, error: '资源路径编码无效' }) }
         if (!relative || !/^(?:[a-z0-9_.-]+\.js|assets\/[a-z0-9_./-]+)$/i.test(relative)) {
           sendJson(res, 404, { ok: false, error: 'not found' })
           return
@@ -1707,7 +1765,7 @@ export function apply(ctx) {
           res.writeHead(200, {
             'content-type': relative.endsWith('.js')
               ? 'text/javascript; charset=utf-8'
-              : 'application/octet-stream',
+              : mimeTypeForName(relative),
             'cache-control': 'no-store',
             'content-length': body.length,
           })
@@ -1724,7 +1782,7 @@ export function apply(ctx) {
       ['/roundtable-ai/api', '/api'],
       ['/roundtable-ai/assets', '/assets'],
     ]) {
-      web.effect(() => web.webServer.register({
+      web.effect(() => register({
         kind: 'prefix',
         path: prefix,
         auth: 'anonymous',
@@ -1733,59 +1791,53 @@ export function apply(ctx) {
             sendJson(res, 405, { ok: false, error: 'method not allowed' })
             return
           }
+          const controller = new AbortController()
+          req.once('aborted', () => controller.abort())
+          res.once('close', () => {
+            if (!res.writableEnded) controller.abort()
+          })
+          let bridgeToken
           try {
             const state = await service.ready
             const url = new URL(req.url || '/', 'http://localhost')
-            const suffix = url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length) : ''
-            const upstreamUrl = `${state.url}${targetPrefix}${suffix}${url.search}`
-            const headers = new Headers()
-            for (const [name, value] of Object.entries(req.headers)) {
-              if (['host', 'connection', 'content-length', 'transfer-encoding', 'accept-encoding', 'origin', 'referer', 'cookie'].includes(name)) continue
-              if (Array.isArray(value)) {
-                for (const item of value) headers.append(name, item)
-              } else if (value != null) {
-                headers.set(name, value)
+            const suffix = url.pathname.slice(prefix.length)
+            const upstreamUrl = state.url + targetPrefix + suffix + url.search
+            // Never forward DSH credentials, cookies or client-provided internal headers.
+            const headers = { 'x-roundtable-internal': state.internalToken }
+            let body
+            if (req.method === 'POST') {
+              headers['content-type'] = 'application/json'
+              if (targetPrefix === '/api' && (suffix === '/ask' || suffix === '/ask/stream')) {
+                const payload = await readJsonRequest(req, MAX_PROXY_BODY)
+                if (payload?.harnessBridge) {
+                  const descriptor = nativeHarness.claimSession(payload.harnessBridge.token)
+                  bridgeToken = descriptor.token
+                  payload.harnessBridge = descriptor
+                }
+                body = JSON.stringify(payload)
+              } else {
+                body = await readLimitedBody(req, MAX_PROXY_BODY)
               }
             }
-            let body
-            if (req.method !== 'GET' && req.method !== 'HEAD') {
-              const chunks = []
-              for await (const chunk of req) chunks.push(chunk)
-              body = Buffer.concat(chunks)
-            }
-            const controller = new AbortController()
-            req.once('aborted', () => controller.abort())
-            res.once('close', () => {
-              if (!res.writableEnded) controller.abort()
-            })
+            if (res.destroyed || controller.signal.aborted) return
             const upstream = await fetch(upstreamUrl, {
-              method: req.method,
-              headers,
-              body: body && body.length ? body : undefined,
-              signal: controller.signal,
+              method: req.method, headers, body, redirect: 'error', signal: controller.signal,
             })
             res.statusCode = upstream.status
-            const contentType = upstream.headers.get('content-type')
-            if (contentType) res.setHeader('content-type', contentType)
-            const cacheControl = upstream.headers.get('cache-control')
-            if (cacheControl) res.setHeader('cache-control', cacheControl)
-            if (!upstream.body) {
-              res.end()
-              return
+            for (const header of ['content-type', 'cache-control']) {
+              const value = upstream.headers.get(header)
+              if (value) res.setHeader(header, value)
             }
-            const stream = Readable.fromWeb(upstream.body)
-            await new Promise((resolve, reject) => {
-              stream.on('error', reject)
-              res.on('error', reject)
-              res.on('finish', resolve)
-              stream.pipe(res)
-            })
+            if (!upstream.body) return res.end()
+            await pipeline(upstream.body, res, { signal: controller.signal })
           } catch (error) {
-            if (!res.headersSent) {
-              sendJson(res, 502, { ok: false, error: errorText(error) })
-            } else {
+            if (!res.headersSent && !res.destroyed) {
+              sendJson(res, error.status || 502, { ok: false, error: errorText(error) })
+            } else if (!res.destroyed) {
               res.destroy()
             }
+          } finally {
+            if (bridgeToken) nativeHarness.closeSession(bridgeToken)
           }
         },
       }), `roundtable-ai: ${targetPrefix} proxy`)

@@ -166,7 +166,9 @@ export function looksLikePathToken(value) {
   if (WINDOWS_ABS.test(text) || UNC_ABS.test(text)) return true
   if (POSIX_ABS.test(text)) {
     const parts = text.split('/').filter(Boolean)
-    if (parts.length >= 2) return true
+    // A prose slash like "无乱码/溢出/重叠" is not a file. Require either a
+    // known extension on the last segment or an explicit directory slash.
+    if (parts.length >= 2) return knownExtension(parts[parts.length - 1]) || /\/$/u.test(text)
     return Boolean(parts.length) && (knownExtension(parts[0]) || /\/$/u.test(text))
   }
   if (hasEllipsis(text)) {
@@ -192,7 +194,8 @@ function looksLikePathTarget(value) {
   if (!text || /[\r\n]/u.test(text)) return false
   if (/^file:\/\//iu.test(text)) return true
   if (SCHEME.test(text) && !WINDOWS_ABS.test(text)) return false
-  if (WINDOWS_ABS.test(text) || UNC_ABS.test(text) || POSIX_ABS.test(text)) return true
+  if (WINDOWS_ABS.test(text) || UNC_ABS.test(text)) return true
+  if (POSIX_ABS.test(text)) return looksLikePathToken(text)
   if (hasEllipsis(text) && /[\\/]/u.test(text)) return true
   if (/\s/u.test(text)) return false
   return looksLikePathToken(text)
@@ -352,7 +355,8 @@ function fileResult(raw, scope, root, relative, extra = {}) {
  * @param {string} rawPath
  * @param {{ sessionWorkspace?: string, workspace?: string, sessionId?: string,
  *   sessionRoot?: string, workspaceRoot?: string,
- *   extraSessionRoots?: string[], extraWorkspaceRoots?: string[] }} [options]
+ *   extraSessionRoots?: string[], extraWorkspaceRoots?: string[],
+ *   fileHints?: Record<string, string> }} [options]
  */
 export function resolveFileTarget(rawPath, options = {}) {
   const raw = String(rawPath || '').trim().replace(/^<|>$/gu, '')
@@ -428,7 +432,14 @@ export function resolveFileTarget(rawPath, options = {}) {
   }
   const relative = parts.filter((part) => part !== '.').join('/')
   if (!relative) return { kind: 'file', ok: false, raw, error: '文件路径为空' }
-  return fileResult(raw, 'session', sessionWorkspace, relative, { fromFileUrl })
+  // A lead's short filename ("deck.pptx") frequently stands for a worker's
+  // real relative path ("output/deck.pptx"). Use a unique basename hint from
+  // the current round's accepted task outputs before falling back to the
+  // session root, so inline links, the link drawer and cards agree.
+  const hint = !parentDirectoryOf(relative) && options.fileHints && typeof options.fileHints === 'object'
+    ? String(options.fileHints[basenameOf(relative).toLowerCase()] || '')
+    : ''
+  return fileResult(raw, 'session', sessionWorkspace, hint || relative, { fromFileUrl, hinted: Boolean(hint) })
 }
 
 /**
@@ -767,7 +778,7 @@ export function collectSessionLinks(rounds, options = {}) {
     const project = round.project && typeof round.project === 'object' ? round.project : null
     if (project) {
       for (const task of (Array.isArray(project.tasks) ? project.tasks : [])) {
-        if (task && typeof task.text === 'string') {
+        if (task && typeof task.text === 'string' && task.verdict?.pass !== false) {
           add(task.text, { roundIndex: index, speaker: task.workerLabel || '成员' })
         }
       }
@@ -777,4 +788,118 @@ export function collectSessionLinks(rounds, options = {}) {
     }
   }
   return result
+}
+
+/**
+ * Learn `basename -> relative path` hints from accepted task outputs.
+ * Only unambiguous names are kept; ambiguous or directory targets are skipped.
+ */
+export function collectFileHints(texts, options = {}) {
+  const hints = {}
+  const ambiguous = new Set()
+  for (const text of (Array.isArray(texts) ? texts : [])) {
+    for (const token of extractLinks(text || '')) {
+      if (!token || token.kind !== 'file') continue
+      const resolved = resolveLinkTarget(token.target, options)
+      if (!resolved || resolved.kind !== 'file' || !resolved.ok) continue
+      const relative = String(resolved.path || '')
+      if (!relative || !parentDirectoryOf(relative)) continue
+      const name = basenameOf(relative).toLowerCase()
+      if (!name) continue
+      if (hints[name] && hints[name] !== relative) ambiguous.add(name)
+      else hints[name] = relative
+    }
+  }
+  for (const name of ambiguous) delete hints[name]
+  return hints
+}
+
+function resolvedFileLinksFromText(text, options, seen) {
+  const files = []
+  for (const token of extractLinks(text || '')) {
+    if (!token || token.kind !== 'file') continue
+    const resolved = resolveLinkTarget(token.target, options)
+    if (!resolved || resolved.kind !== 'file' || !resolved.ok) continue
+    // Deliverable cards only show files. A task may mention "build/" or a
+    // folder while explaining how it worked; those are not deliverables.
+    // "build/" is a working directory, not a deliverable. Keep extension-less
+    // files (e.g. README or a Makefile) usable by only dropping explicit
+    // directory targets here.
+    if (/[\\/]$/u.test(String(token.target || ''))) continue
+    const key = `${resolved.scope}:${resolved.path}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    files.push({ key, raw: token.target, label: token.label || token.target, resolved })
+  }
+  return files
+}
+
+/**
+ * Pick the file cards shown for a project round.
+ *
+ * The lead's final answer often writes a short bare filename ("报告.pptx")
+ * while the actual worker wrote it one directory deeper ("output/报告.pptx").
+ * Resolving the final answer alone therefore points at a nonexistent path.
+ * Merge the passed task outputs in as the source of truth for real paths:
+ * a bare final filename that matches a task file by basename is replaced by
+ * that task file, and passed task files not mentioned in the final answer are
+ * still offered as deliverables.
+ *
+ * Failed tasks are deliberately not passed here; their broken artifacts must
+ * not be presented as ready deliverables. The final answer may still mention
+ * one explicitly, in which case the final-answer link is kept as-is.
+ *
+ * @param {{ finalText?: string, taskTexts?: string[] }} source
+ * @param {object} [options] same root options as `resolveLinkTarget`
+ */
+export function collectDeliverableFiles(source = {}, options = {}) {
+  const finalFiles = resolvedFileLinksFromText(source.finalText || '', options, new Set())
+  const taskFiles = resolvedFileLinksFromText(
+    (Array.isArray(source.taskTexts) ? source.taskTexts : []).join('\n'),
+    options,
+    new Set(),
+  )
+  // 0.2.19: a failed/unaccepted task must not become a deliverable card just
+  // because the final answer mentions its path. Accepted task files win if a
+  // basename ever collides.
+  const rejectedFiles = resolvedFileLinksFromText(
+    (Array.isArray(source.rejectedTaskTexts) ? source.rejectedTaskTexts : []).join('\n'),
+    options,
+    new Set(),
+  )
+  const acceptedNames = new Set(taskFiles.map((file) => basenameOf(file.resolved.path).toLowerCase()).filter(Boolean))
+  const rejectedNames = new Set(rejectedFiles.map((file) => basenameOf(file.resolved.path).toLowerCase()).filter(Boolean))
+  const taskByBasename = new Map()
+  for (const file of taskFiles) {
+    const name = basenameOf(file.resolved.path).toLowerCase()
+    if (!name) continue
+    if (!taskByBasename.has(name)) taskByBasename.set(name, [])
+    taskByBasename.get(name).push(file)
+  }
+  const chosen = []
+  const seen = new Set()
+  const add = (file) => {
+    if (!file || seen.has(file.key)) return
+    seen.add(file.key)
+    chosen.push({
+      ...file,
+      name: basenameOf(file.resolved.path) || file.raw || '文件',
+      extension: fileExtensionOf(file.resolved.path) || '',
+    })
+  }
+  for (const file of finalFiles) {
+    const name = basenameOf(file.resolved.path).toLowerCase()
+    if (rejectedNames.has(name) && !acceptedNames.has(name)) continue
+    const matches = taskByBasename.get(name) || []
+    const bare = !parentDirectoryOf(file.resolved.path)
+    // Only substitute when there is a single concrete candidate; an ambiguous
+    // basename is better shown with the concrete task files alone. Keeping the
+    // bare final link would add a dead card for a path that does not exist.
+    if (bare && matches.length === 1) add(matches[0])
+    else if (bare && matches.length > 1) {
+      /* task files are appended below */
+    } else add(file)
+  }
+  for (const file of taskFiles) add(file)
+  return chosen
 }

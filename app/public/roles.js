@@ -70,8 +70,71 @@ export const DEFAULT_CARD_IDS = Object.freeze([
   'preset-engineer',
 ])
 
+/**
+ * The five star-map cover illustrations available to cards the user creates.
+ * These IDs are stored on custom cards only; the six built-in cards never use
+ * them. Covers are independent of role names — the artwork carries no baked
+ * Chinese/English name or Roman numeral.
+ */
+export const STAR_COVERS = Object.freeze([
+  Object.freeze({ id: 'star-host', file: 'star-host.svg', label: '星图封面 1' }),
+  Object.freeze({ id: 'star-analyst', file: 'star-analyst.svg', label: '星图封面 2' }),
+  Object.freeze({ id: 'star-critic', file: 'star-critic.svg', label: '星图封面 3' }),
+  Object.freeze({ id: 'star-engineer', file: 'star-engineer.svg', label: '星图封面 4' }),
+  Object.freeze({ id: 'star-researcher', file: 'star-researcher.svg', label: '星图封面 5' }),
+])
+
+export const STAR_COVER_IDS = Object.freeze(STAR_COVERS.map((cover) => cover.id))
+
 function text(value, limit) {
   return typeof value === 'string' ? value.trim().slice(0, limit) : ''
+}
+
+const PRESET_IDS = new Set(PRESET_ROLES.map((preset) => preset.id))
+
+/** The six built-in cards are fixed: no cover picker and no cover assignment. */
+export function isPresetCardId(id) {
+  return PRESET_IDS.has(text(id, 80))
+}
+
+export function isStarCoverId(id) {
+  return STAR_COVER_IDS.includes(text(id, 80))
+}
+
+/**
+ * Uniformly pick one of the five star-map covers. `random` is injectable so
+ * tests can pin every branch; production calls it exactly once while a new
+ * custom card is created.
+ *
+ * @param {() => number} [random]
+ * @returns {string}
+ */
+export function pickStarCover(random = Math.random) {
+  const value = typeof random === 'function' ? Number(random()) : Math.random()
+  const safe = Number.isFinite(value) ? Math.min(Math.max(value, 0), 0.999999999999) : 0
+  return STAR_COVER_IDS[Math.floor(safe * STAR_COVER_IDS.length)]
+}
+
+/**
+ * Presentation for the name printed on the BOTTOM of star-map covers.
+ * Nothing is translated, transliterated or replaced with a placeholder: empty
+ * input stays empty, mixed Chinese/English stays verbatim, and `fit` only picks
+ * a sizing tier for long names.
+ *
+ * @param {unknown} name
+ * @returns {{ text: string, fit: 'empty' | 'normal' | 'compact' | 'tight' }}
+ */
+export function cardNamePresentation(name) {
+  const raw = typeof name === 'string' ? name.trim() : ''
+  if (!raw) return { text: '', fit: 'empty' }
+  let units = 0
+  for (const char of raw) {
+    if (/\s/u.test(char)) units += 0.35
+    else if (/[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]/u.test(char)) units += 1
+    else units += 0.55
+  }
+  const fit = units <= 7.5 ? 'normal' : units <= 12.5 ? 'compact' : 'tight'
+  return { text: raw, fit }
 }
 
 /**
@@ -194,8 +257,10 @@ export function normalizeCard(raw) {
   const name = text(raw.name, CARD_LIMITS.name)
   const prompt = text(raw.prompt, CARD_LIMITS.prompt)
   if (!name && !prompt) return null
-  return {
-    id: text(raw.id, 80) || newCardId(),
+  const id = text(raw.id, 80) || newCardId()
+  const coverId = isStarCoverId(raw.coverId) ? text(raw.coverId, 80) : ''
+  const card = {
+    id,
     name: name || '未命名成员',
     title: text(raw.title, CARD_LIMITS.title),
     prompt,
@@ -205,6 +270,11 @@ export function normalizeCard(raw) {
       .filter(Boolean))]
       .slice(0, CARD_LIMITS.skillsPerCard),
   }
+  // Built-in cards stay exactly as they were: no cover field at all, even if a
+  // stale/hand-edited record tried to attach one. Old custom cards keep their
+  // data and simply have no cover until the user chooses one.
+  if (!isPresetCardId(id)) card.coverId = coverId
+  return card
 }
 
 /** @param {unknown} raw */
@@ -221,15 +291,29 @@ export function normalizeCards(raw) {
   return cards
 }
 
-/** @param {{name?:string, title?:string, prompt?:string, outputs?:string}} input */
-export function createCard(input = {}) {
-  return normalizeCard({ ...input, id: newCardId() }) || {
-    id: newCardId(),
+/**
+ * Create a brand-new custom card. A random star cover is chosen exactly once
+ * here (unless the caller already supplied a valid coverId); editing, saving
+ * and reloading never re-roll it.
+ *
+ * @param {{name?:string, title?:string, prompt?:string, outputs?:string, coverId?:string}} input
+ * @param {() => number} [random]
+ */
+export function createCard(input = {}, random = Math.random) {
+  const source = input && typeof input === 'object' ? input : {}
+  const id = newCardId()
+  const requested = text(source.coverId, 80)
+  const coverId = isStarCoverId(requested) ? requested : pickStarCover(random)
+  const normalized = normalizeCard({ ...source, id, coverId })
+  if (normalized) return { ...normalized, coverId }
+  return {
+    id,
     name: '未命名成员',
     title: '',
     prompt: '',
     outputs: '',
     skillIds: [],
+    coverId,
   }
 }
 

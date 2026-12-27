@@ -60,10 +60,21 @@ export function createConfigStore(file) {
 
   /** @param {import('./roster.js').Provider[]} roster */
   function write(roster) {
+    // Keep a damaged file recoverable even when read() returned starter seats.
+    if (existsSync(file)) {
+      let valid = false
+      try {
+        const old = JSON.parse(readFileSync(file, 'utf8'))
+        valid = Array.isArray(old.providers)
+          ? old.providers.every(item => item?.model && item.endpoint)
+          : Boolean(old.keys || old.models || old.endpoints)
+      } catch { /* refuse to replace unreadable content */ }
+      if (!valid) throw new Error('配置文件无法读取或结构异常，已保留原文件。请备份并修复 config.json 后重试。')
+    }
     ensureDir()
     const payload = { version: CONFIG_VERSION, providers: roster }
     const tmp = `${file}.${process.pid}.tmp`
-    writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
+    writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
     renameSync(tmp, file)
   }
 

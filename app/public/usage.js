@@ -3,6 +3,16 @@
 
 export const COST_CURRENCY = 'USD'
 
+/**
+ * When a project run is stopped/aborted, its final.usage is the run aggregate
+ * (plan + tasks + verify + final), already itemized on the round. Counting it
+ * again doubles the token ledger. Only a successful, non-stopped final is a
+ * single synthesis request that belongs in usage entries.
+ */
+export function finalUsageIsSingle(final) {
+  return Boolean(final && final.usage && final.ok !== false && final.aborted !== true && final.stopped !== true)
+}
+
 const PRICE_LIMITS = Object.freeze({
   input: 100,
   output: 500,
@@ -113,6 +123,13 @@ export function usageEntriesForRound(round, seats = []) {
     if (project.planUsage) push(project.planUsage, leadLabel, leadModel, 'plan')
     for (const task of (Array.isArray(project.tasks) ? project.tasks : [])) {
       if (!task) continue
+      const attempts = task.usage?.attempts
+      if (Array.isArray(attempts) && attempts.length) {
+        for (const attempt of attempts) {
+          if (attempt) push(attempt.usage, attempt.label, attempt.model, 'task')
+        }
+        continue
+      }
       const seat = seatOf(seats, task.workerId)
       push(task.usage, task.workerLabel || (seat && seat.label) || '成员',
         task.workerModel || (seat && seat.model) || '', 'task')
@@ -120,7 +137,7 @@ export function usageEntriesForRound(round, seats = []) {
     for (const usage of (Array.isArray(project.verifyUsage) ? project.verifyUsage : [])) {
       push(usage, leadLabel, leadModel, 'verify')
     }
-    if (project.final) push(project.final.usage, leadLabel, leadModel, 'final')
+    if (finalUsageIsSingle(project.final)) push(project.final.usage, leadLabel, leadModel, 'final')
     return entries
   }
 

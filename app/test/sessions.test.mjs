@@ -256,6 +256,8 @@ describe('project mode data', () => {
         project: {
           leadLabel: 'A',
           fallback: false,
+          planContext: { total: 10, system: 2, tools: 0, conversation: 8 },
+          verifyContext: { total: 20, system: 2, tools: 0, conversation: 18 },
           tasks: [{ id: 't1', title: '拆解', brief: '拆', workerId: 'b', workerLabel: 'B', workerColor: '#123', text: '结果', ok: true, usage: { input: 10, output: 5, total: 15, cacheRead: 0 } }],
           final: { text: '最终答案', ok: true, usage: { input: 20, output: 8, total: 28, cacheRead: 0 } },
         },
@@ -264,7 +266,25 @@ describe('project mode data', () => {
     const round = session.rounds[0]
     assert.equal(round.project.tasks[0].text, '结果')
     assert.equal(round.project.final.text, '最终答案')
+    assert.equal(round.project.verifyContext.total, 20)
     assert.deepEqual(usageTotals({ rounds: [round] }), { requests: 2, input: 30, output: 13, total: 43, cacheRead: 0 })
+  })
+
+  it('does not double-count aggregate usage on a stopped or aborted final', () => {
+    const round = {
+      project: {
+        planUsage: { input: 100, output: 20, total: 120, cacheRead: 0 },
+        tasks: [{ id: 't1', workerId: 'b', workerLabel: 'B', usage: { input: 500, output: 10, total: 510, cacheRead: 0 } }],
+        verifyUsage: [{ input: 50, output: 5, total: 55, cacheRead: 0 }],
+        final: {
+          ok: false,
+          aborted: true,
+          stopped: true,
+          usage: { input: 650, output: 35, total: 685, cacheRead: 0 },
+        },
+      },
+    }
+    assert.deepEqual(usageTotals({ rounds: [round] }), { requests: 3, input: 650, output: 35, total: 685, cacheRead: 0 })
   })
 
   it('keeps the live phase, plan and trace fields across a refresh', () => {

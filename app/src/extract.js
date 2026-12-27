@@ -8,6 +8,21 @@ import { inflateRawSync, inflateSync } from 'node:zlib'
 
 export const MAX_TEXT_CHARS = 200_000
 
+// Bound cumulative decompression across the entire upload, including PDF streams.
+const DECODE_LIMIT = 64 * 1024 * 1024
+function decodePart(raw, inflate, remaining) {
+  try {
+    const bytes = inflate ? inflate(raw, { maxOutputLength: Math.max(1, remaining) }) : raw
+    if (bytes.length > remaining) throw new RangeError()
+    return bytes
+  } catch (error) {
+    if (error instanceof RangeError || error.code === 'ERR_BUFFER_TOO_LARGE') {
+      throw new Error('文档解压后超过 64 MB，请拆分文件')
+    }
+    return null
+  }
+}
+
 const TEXT_EXTENSIONS = new Set([
   'txt', 'md', 'markdown', 'csv', 'tsv', 'json', 'jsonl', 'yaml', 'yml', 'log',
   'xml', 'html', 'htm', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'py', 'go', 'rs',
@@ -37,6 +52,7 @@ export function readZipEntries(buffer) {
   const count = buffer.readUInt16LE(eocd + 10)
   let offset = buffer.readUInt32LE(eocd + 16)
   const entries = new Map()
+  let remaining = DECODE_LIMIT
 
   for (let index = 0; index < count; index += 1) {
     if (buffer.readUInt32LE(offset) !== 0x02014b50) break
@@ -52,10 +68,10 @@ export function readZipEntries(buffer) {
     const localExtraLength = buffer.readUInt16LE(localOffset + 28)
     const dataStart = localOffset + 30 + localNameLength + localExtraLength
     const raw = buffer.subarray(dataStart, dataStart + compressedSize)
-    try {
-      entries.set(name, method === 0 ? Buffer.from(raw) : inflateRawSync(raw))
-    } catch {
-      /* skip unreadable entries */
+    const bytes = decodePart(raw, method === 0 ? null : inflateRawSync, remaining)
+    if (bytes) {
+      remaining -= bytes.length
+      entries.set(name, bytes)
     }
     offset += 46 + nameLength + extraLength + commentLength
   }
@@ -123,6 +139,7 @@ function xlsxText(entries) {
   if (!sheets.length) throw new Error('xlsx 里找不到工作表')
 
   const out = []
+  let size = 0
   for (const name of sheets) {
     const xml = entries.get(name).toString('utf8')
     out.push(`# ${name.replace(/^xl\/worksheets\//, '').replace(/\.xml$/, '')}`)
@@ -136,6 +153,8 @@ function xlsxText(entries) {
         if (type === 's' && value !== undefined) text = shared[Number(value)] || ''
         else if (inline) text = decodeXml(inline.replace(/<[^>]+>/g, ''))
         else if (value !== undefined) text = decodeXml(value)
+        size += text.length + 1
+        if (size > MAX_TEXT_CHARS + 1) return [...out, ...cells, text].join('\n').slice(0, MAX_TEXT_CHARS + 1)
         cells.push(text.replace(/\s+/g, ' ').trim())
       }
       if (cells.some(Boolean)) out.push(cells.join('\t'))
@@ -203,6 +222,7 @@ function textFromPdfContent(content) {
 }
 
 export function extractPdfText(buffer) {
+  let remaining = DECODE_LIMIT
   const source = buffer.toString('latin1')
   const pieces = []
   let index = 0
@@ -215,12 +235,9 @@ export function extractPdfText(buffer) {
     const end = source.indexOf('endstream', start)
     if (end === -1) break
     const raw = buffer.subarray(start, end)
-    let content = ''
-    try {
-      content = inflateSync(raw).toString('latin1')
-    } catch {
-      content = raw.toString('latin1')
-    }
+    const bytes = decodePart(raw, inflateSync, remaining) ?? decodePart(raw, null, remaining)
+    remaining -= bytes.length
+    const content = bytes.toString('latin1')
     if (content.includes('Tj') || content.includes('TJ')) pieces.push(textFromPdfContent(content))
     index = end + 'endstream'.length
   }

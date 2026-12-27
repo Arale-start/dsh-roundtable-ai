@@ -33,60 +33,6 @@ function pickExternalSignal(request) {
 }
 
 /**
- * 没有主持人时的 peer 流程：与 askStream 发出同样的事件（round-start / seat-start /
- * delta / reasoning-delta / tool-* / seat-done / all-done），但支持外部停止。
- */
-async function runPeerRound(request, { seats, roster, harness, emit, signal }) {
-  // 与 askStream 保持同一套请求校验（例如空对话直接报 failed）。
-  const valid = validateRequest(request)
-  if (!valid.ok) {
-    emit({ type: 'failed', error: valid.error })
-    return
-  }
-  const mode = request.mode === 'sequential' ? 'sequential' : 'parallel'
-  emit({
-    type: 'round-start',
-    mode,
-    seats: seats.map((provider) => ({
-      id: provider.id,
-      label: provider.label,
-      color: provider.color,
-      model: provider.model,
-    })),
-  })
-  const results = []
-  const peerNotes = []
-  const runSeat = async (provider) => {
-    if (signal.aborted) return
-    emit({ type: 'seat-start', id: provider.id })
-    const result = await streamProvider(provider, {
-      messages: seatMessages(request, roster, provider, peerNotes.slice()),
-      timeoutMs: request.timeoutMs,
-      fetchImpl: request.fetchImpl,
-      signal,
-      onDelta: (text) => emit({ type: 'delta', id: provider.id, text }),
-      onReasoning: (text) => emit({ type: 'reasoning-delta', phase: 'peer', seatId: provider.id, text }),
-      ...createToolEventReporter(emit, { phase: 'peer', seatId: provider.id }),
-      ...(harness || {}),
-    })
-    results.push(result)
-    emit({ type: 'seat-done', id: provider.id, result })
-    if (result.ok && result.text) peerNotes.push(`[${provider.label}] ${result.text}`)
-    return result
-  }
-  if (mode === 'sequential') {
-    for (const provider of seats) {
-      if (signal.aborted) break
-      await runSeat(provider)
-    }
-  } else {
-    await Promise.all(seats.map((provider) => runSeat(provider)))
-  }
-  if (signal.aborted) emit({ type: 'all-done', results, mode, stopped: true })
-  else emit({ type: 'all-done', results, mode })
-}
-
-/**
  * @param {{
  *   rounds?: any[], question: string, images?: any[], messages?: any[],
  *   targets?: string[], roster: any[], cards?: object, autoSkills?: any,
@@ -103,6 +49,11 @@ export async function runDebateStream(request) {
   const seats = selectProviders(roster, request.targets)
   if (!seats.length) {
     emit({ type: 'failed', error: '没有选中任何 API' })
+    return
+  }
+  const valid = validateRequest(request)
+  if (!valid.ok) {
+    emit({ type: 'failed', error: valid.error })
     return
   }
   const externalSignal = pickExternalSignal(request)
@@ -129,7 +80,7 @@ export async function runDebateStream(request) {
       : null
     const host = explicitHost || debateHostOf(seats)
     if (!host) {
-      await runPeerRound(request, { seats, roster, harness, emit, signal: runAbort.signal })
+      await askStream({ ...request, signal: runAbort.signal })
       return
     }
 
@@ -155,12 +106,15 @@ export async function runDebateStream(request) {
       if (isStopped()) return
       emit({ type: 'seat-start', id: provider.id })
       const result = await streamProvider(provider, {
-        messages: seatMessages(request, roster, provider, peerNotes.slice()),
+        messages: seatMessages(request, seats, provider, peerNotes.slice()),
         timeoutMs: request.timeoutMs,
         fetchImpl: request.fetchImpl,
         signal: runAbort.signal,
         onDelta: (text) => emit({ type: 'delta', id: provider.id, text }),
         onReasoning: (text) => emit({ type: 'reasoning-delta', phase: 'peer', seatId: provider.id, text }),
+        onContext: (info) => {
+          if (info && info.context) emit({ type: 'seat-context', id: provider.id, context: info.context })
+        },
         ...createToolEventReporter(emit, { phase: 'peer', seatId: provider.id }),
         ...(harness || {}),
       })
@@ -185,6 +139,15 @@ export async function runDebateStream(request) {
       return
     }
 
+    if (!peerNotes.length) {
+      emit({
+        type: 'host-done', id: host.id,
+        result: { ok: false, text: '', error: '没有收到有效的成员发言，已跳过主持人汇总。' },
+      })
+      emit({ type: 'all-done', results, mode })
+      return
+    }
+
     // 主持人最后汇总其他成员的意见。
     emit({ type: 'host-start', id: host.id, label: host.label, color: host.color, model: host.model })
     const card = request.cards && typeof request.cards === 'object' ? request.cards[host.id] : null
@@ -194,12 +157,17 @@ export async function runDebateStream(request) {
       images: request.images,
       roster: seats,
       self: host,
+      card,
       debateHost: true,
       hostNotes: peerNotes,
       skills: resolveCardSkills(card),
       summary: request.summary,
       memories: request.memories,
     })
+    if (!Array.isArray(request.rounds)) {
+      // The legacy messages form has no separate question field.
+      hostMessages.splice(1, 0, ...seatMessages(request, seats, host).slice(1))
+    }
     const hostResult = await streamProvider(host, {
       messages: hostMessages,
       timeoutMs: request.timeoutMs,
@@ -207,6 +175,9 @@ export async function runDebateStream(request) {
       signal: runAbort.signal,
       onDelta: (text) => emit({ type: 'host-delta', text }),
       onReasoning: (text) => emit({ type: 'reasoning-delta', phase: 'peer', seatId: host.id, text }),
+      onContext: (info) => {
+        if (info && info.context) emit({ type: 'host-context', id: host.id, context: info.context })
+      },
       ...createToolEventReporter(emit, { phase: 'peer', seatId: host.id }),
       ...(harness || {}),
     })

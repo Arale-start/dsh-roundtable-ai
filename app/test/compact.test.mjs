@@ -63,12 +63,21 @@ describe('round occupancy', () => {
     assert.ok(Math.abs(occ.ratio - 5_000 / effectiveInput(rows[1])) < 1e-9)
   })
 
-  it('covers project tasks and the lead synthesis', () => {
-    const rows = [seat('a'), seat('b')]
-    const round = { project: { tasks: [{ workerId: 'b', usage: usage(100) }], final: { usage: usage(300) } } }
+  it('uses task context and ignores cumulative task usage for project rounds', () => {
+    const rows = [
+      seat('a', { contextWindow: 10_000, maxTokens: 1_000 }),
+      seat('b', { contextWindow: 10_000, maxTokens: 1_000 }),
+    ]
+    const round = {
+      project: {
+        tasks: [{ workerId: 'b', usage: usage(100_000), context: { total: 5_000, system: 0, tools: 0, conversation: 5_000 } }],
+        final: { usage: usage(300), context: { total: 300, system: 0, tools: 0, conversation: 300 } },
+      },
+    }
     const occ = roundOccupancy(round, rows, 'a')
-    assert.equal(occ.seatId, 'a')
-    assert.equal(occ.used, 300)
+    assert.equal(occ.seatId, 'b')
+    assert.equal(occ.used, 5_000)
+    assert.equal(occ.source, 'task:')
   })
 })
 
@@ -125,49 +134,163 @@ describe('compaction plan', () => {
   })
 })
 
-describe('stable session context', () => {
+describe('all-seat session context', () => {
   const rows = [
     seat('lead', { contextWindow: 100_000, maxTokens: 4_000 }),
     seat('worker', { contextWindow: 10_000, maxTokens: 1_000 }),
   ]
   const context = (total) => ({ total, system: 100, tools: 200, conversation: total - 300 })
 
-  it('follows the lead across rounds instead of the worst seat of only the last round', () => {
+  it('shows the highest-occupancy request in the newest project round', () => {
     const session = {
       architecture: 'project',
       seatIds: ['lead', 'worker'],
       leadSeatId: 'lead',
       rounds: [
-        { project: { final: { usage: usage(300), context: context(300) }, tasks: [{ workerId: 'worker', usage: usage(900), context: context(900) }] } },
-        { project: { final: { usage: usage(600), context: context(600) }, tasks: [{ workerId: 'worker', usage: usage(100), context: context(100) }] } },
+        { project: { final: { usage: usage(300), context: context(300) }, tasks: [{ id: 't1', workerId: 'worker', usage: usage(900), context: context(900) }] } },
+        { project: { final: { usage: usage(600), context: context(600) }, tasks: [{ id: 't2', workerId: 'worker', usage: usage(500), context: context(500) }] } },
+      ],
+    }
+    const occ = contextOccupancyOfSession(session, rows)
+    // 600/95k = 0.6% for the lead, 500/7.1k = 7% for the worker.
+    assert.equal(occ.seatId, 'worker')
+    assert.equal(occ.used, 500)
+    assert.equal(occ.source, 'task:t2')
+    assert.equal(occ.strategy, 'all')
+    assert.equal(occ.capacity, effectiveInput(rows[1]))
+    assert.ok(occ.ratio > 0.05)
+    assert.deepEqual(
+      occ.seats.map((item) => [item.seatId, item.used, item.pending]),
+      [['lead', 600, false], ['worker', 500, false]],
+    )
+  })
+
+  it('falls back to the previous project round while a new round has no context yet', () => {
+    const session = {
+      architecture: 'project',
+      seatIds: ['lead', 'worker'],
+      leadSeatId: 'lead',
+      rounds: [
+        { project: { final: { usage: usage(600), context: context(600) }, tasks: [] } },
+        { project: { tasks: [], final: { status: 'running', usage: null, context: null } } },
       ],
     }
     const occ = contextOccupancyOfSession(session, rows)
     assert.equal(occ.seatId, 'lead')
     assert.equal(occ.used, 600)
     assert.equal(occ.source, 'final')
-    assert.equal(occ.context.conversation, 300)
-    assert.equal(occ.capacity, effectiveInput(rows[0]))
-    assert.ok(occ.ratio < 1)
   })
 
-  it('uses the host in a debate and the host answer fallback', () => {
+  it('does not use cumulative task usage when a worker has no context breakdown', () => {
+    const session = {
+      architecture: 'project',
+      seatIds: ['lead', 'worker'],
+      leadSeatId: 'lead',
+      rounds: [{
+        project: {
+          final: { usage: usage(600), context: context(600) },
+          tasks: [{ id: 't1', workerId: 'worker', usage: usage(1_000_000) }],
+        },
+      }],
+    }
+    const occ = contextOccupancyOfSession(session, rows)
+    assert.equal(occ.seatId, 'lead')
+    assert.equal(occ.used, 600)
+  })
+
+  it('ignores aggregate usage on an aborted final and can use a previous round', () => {
+    const session = {
+      architecture: 'project',
+      seatIds: ['lead', 'worker'],
+      leadSeatId: 'lead',
+      rounds: [
+        { project: { final: { usage: usage(600), context: context(600) }, tasks: [] } },
+        { project: { final: { ok: false, aborted: true, usage: usage(400_000), context: null }, tasks: [] } },
+      ],
+    }
+    const occ = contextOccupancyOfSession(session, rows)
+    assert.equal(occ.source, 'final')
+    assert.equal(occ.used, 600)
+  })
+
+  it('keeps the primary seat budget when a fresh project round has no context yet', () => {
+    const session = {
+      architecture: 'project',
+      seatIds: ['lead', 'worker'],
+      leadSeatId: 'lead',
+      rounds: [{ project: { tasks: [], final: { status: 'running', usage: null, context: null } } }],
+    }
+    const occ = contextOccupancyOfSession(session, rows)
+    assert.equal(occ.used, 0)
+    assert.equal(occ.capacity, effectiveInput(rows[0]))
+    assert.equal(occ.seatId, 'lead')
+    assert.deepEqual(occ.seats.map((item) => [item.seatId, item.pending]), [['lead', true], ['worker', true]])
+  })
+
+  it('uses the configured lead/host budget even when that seat is not first', () => {
+    const rows = [
+      seat('grok', { contextWindow: 131_072, maxTokens: 32_768 }),
+      seat('deepseek', { contextWindow: 1_048_576, maxTokens: 393_216 }),
+    ]
+    const project = contextOccupancyOfSession({
+      architecture: 'project',
+      seatIds: ['grok', 'deepseek'],
+      leadSeatId: 'deepseek',
+      rounds: [],
+    }, rows)
+    assert.equal(project.seatId, 'deepseek')
+    assert.equal(project.capacity, effectiveInput(rows[1]))
+
+    const peer = contextOccupancyOfSession({
+      architecture: 'peer',
+      seatIds: ['grok', 'deepseek'],
+      hostSeatId: 'deepseek',
+      rounds: [],
+    }, rows)
+    assert.equal(peer.seatId, 'deepseek')
+    assert.equal(peer.capacity, Math.round(effectiveInput(rows[1]) * 0.5))
+  })
+
+  it('includes verify request context in the project peak', () => {
+    const session = {
+      architecture: 'project',
+      seatIds: ['lead', 'worker'],
+      leadSeatId: 'lead',
+      rounds: [{
+        project: {
+          final: { usage: usage(100), context: context(100) },
+          verifyContext: context(900),
+          tasks: [],
+        },
+      }],
+    }
+    const occ = contextOccupancyOfSession(session, rows)
+    assert.equal(occ.source, 'verify')
+    assert.equal(occ.used, 900)
+  })
+
+  it('shows all debate seats and uses the highest-occupancy request', () => {
     const session = {
       architecture: 'peer',
       seatIds: ['host', 'worker'],
       hostSeatId: 'host',
       rounds: [{
         answers: [{ id: 'worker', usage: usage(500), context: context(500) }],
-        host: { id: 'host', usage: usage(400), context: context(400) },
+        host: { id: 'host', usage: usage(9_000), context: context(9_000) },
       }],
     }
     const occ = contextOccupancyOfSession(session, rows)
     assert.equal(occ.seatId, 'host')
-    assert.equal(occ.used, 400)
+    assert.equal(occ.used, 9_000)
     assert.equal(occ.source, 'host')
+    assert.equal(occ.strategy, 'all')
+    assert.deepEqual(
+      occ.seats.map((item) => [item.seatId, item.used]),
+      [['host', 9_000], ['worker', 500]],
+    )
   })
 
-  it('keeps the primary seat for old rounds that have usage but no context breakdown', () => {
+  it('picks the highest usage when old rounds have no context breakdown', () => {
     const session = {
       architecture: 'peer',
       seatIds: ['lead', 'worker'],
@@ -179,11 +302,12 @@ describe('stable session context', () => {
     }
     const occ = contextOccupancyOfSession(session, rows)
     assert.equal(occ.source, 'answer')
-    assert.equal(occ.seatId, 'lead')
-    assert.equal(occ.used, 100)
+    assert.equal(occ.seatId, 'worker')
+    assert.equal(occ.used, 900)
+    assert.deepEqual(occ.seats.map((item) => item.seatId), ['lead', 'worker'])
   })
 
-  it('falls back to the last-round worst seat only when the primary has no usage', () => {
+  it('lists a pending host while a worker is the only one with context', () => {
     const session = {
       architecture: 'peer',
       seatIds: ['lead', 'worker'],
@@ -193,7 +317,11 @@ describe('stable session context', () => {
       ] }],
     }
     const occ = contextOccupancyOfSession(session, rows)
-    assert.equal(occ.source, 'last-round')
+    assert.equal(occ.source, 'answer')
     assert.equal(occ.seatId, 'worker')
+    assert.deepEqual(
+      occ.seats.map((item) => [item.seatId, item.pending]),
+      [['lead', true], ['worker', false]],
+    )
   })
 })

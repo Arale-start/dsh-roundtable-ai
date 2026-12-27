@@ -185,13 +185,82 @@ export function toolCallInfo(call) {
   return { id, name, arguments: args, category, summary }
 }
 
+// Only group adjacent read-only tools on executors that explicitly support
+// batching. DSH determines concurrency within a batch. Every other operation
+// (including shell, network, writes and dependency loading) is a barrier.
+const BATCH_READS = new Set(['read', 'read_image', 'glob', 'grep'])
+const MAX_READ_BATCH = 3
+const MAX_CALLS_PER_TURN = 16
+
+export async function appendToolResults(calls, {
+  toolExecutor, signal, onToolStart, onToolEnd, messages, toolLog,
+}) {
+  let used = 0
+  for (let i = 0; i < calls.length && !signal?.aborted;) {
+    let end = i + 1
+    if (typeof toolExecutor.batch === 'function' && BATCH_READS.has(calls[i].name)) {
+      const limit = Math.min(i + MAX_READ_BATCH, MAX_CALLS_PER_TURN, calls.length)
+      while (end < limit && BATCH_READS.has(calls[end].name)) {
+        if (calls.slice(i, end).some(item => item.id === calls[end].id)) break
+        end++
+      }
+    }
+    const batch = calls.slice(i, end)
+    const infos = []
+    for (const call of batch) {
+      const info = toolCallInfo(call)
+      infos.push(info)
+      onToolStart(info)
+      if (signal?.aborted) break
+    }
+    const started = Date.now()
+    let results
+    if (signal?.aborted) {
+      results = infos.map(() => ({ isError: true, text: '本轮已停止，后续调用已取消。' }))
+    } else if (i >= MAX_CALLS_PER_TURN) {
+      results = [{
+        isError: true,
+        text: `本轮单次回复的工具调用已达到安全上限（每次回复最多 ${MAX_CALLS_PER_TURN} 次），本次未执行；这是本次回复的调用数量安全上限，不是模型账户额度。`,
+      }]
+    } else {
+      used += batch.length
+      try {
+        results = batch.length === 1
+          ? [await toolExecutor(batch[0], { signal })]
+          : await toolExecutor.batch(batch, { signal })
+        if (!Array.isArray(results) || results.length !== batch.length) {
+          throw new Error('批量工具返回的结果数量不匹配')
+        }
+      } catch (error) {
+        results = infos.map(() => ({ isError: true, text: '工具执行失败：' + String(error?.message || error) }))
+      }
+    }
+    const ms = Date.now() - started
+    for (const [j, info] of infos.entries()) {
+      let result = results[j]
+      if (!result || typeof result !== 'object') result = { isError: false, text: String(result ?? '') }
+      onToolEnd({ ...info, ms }, result)
+      const text = String(result.text || (result.isError ? '工具调用失败' : '（工具没有返回文本）'))
+      toolLog.push({ name: info.name, isError: Boolean(result.isError), text })
+      messages.push({ role: 'tool', tool_call_id: info.id, name: info.name, content: text.slice(0, 16_000) })
+    }
+    i = end
+  }
+  return used
+}
+
 function clipText(value, limit) {
   const text = typeof value === 'string' ? value : String(value ?? '')
   return text.length > limit ? `${text.slice(0, limit)}\n…（已截断）` : text
 }
 
 function safeInfo(info) {
-  const base = toolCallInfo(info)
+  // Calls from appendToolResults are already classified. Do not parse large
+  // JSON arguments again for each start and finish event.
+  const base = info && typeof info.id === 'string' && typeof info.name === 'string'
+    && typeof info.arguments === 'string' && typeof info.summary === 'string' && info.summary
+    && typeof info.category === 'string' && info.category
+    ? info : toolCallInfo(info)
   return {
     ...base,
     id: (info && typeof info.id === 'string' && info.id) || base.id,
